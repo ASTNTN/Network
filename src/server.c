@@ -848,10 +848,11 @@ static void expire_absent(void)
 		drop_candidate(ERR_UNEXPECTED_MESSAGE, "no CONNECT in time");
 }
 
+// During a game: Ctrl-C takes effect at CLEANUP, once the game completes.
 static void note_exit_request(void)
 {
 	if (exit_requested && !exit_noted) {
-		log_msg("Ctrl-C received: the server will exit when a game completes");
+		log_msg("Ctrl-C received: the server will exit when the game completes");
 		exit_noted = 1;
 	}
 }
@@ -859,7 +860,6 @@ static void note_exit_request(void)
 // Wait up to POLL_MS for a new connection or a returning player's CONNECT.
 static void serve_listener(int listener)
 {
-	note_exit_request();
 	struct pollfd pfd[2] = {{listener, POLLIN, 0}, {candidate.fd, POLLIN, 0}};
 	int n = poll(pfd, candidate.fd >= 0 ? 2 : 1, POLL_MS);
 	if (n > 0 && candidate.fd >= 0 && pfd[1].revents)
@@ -869,10 +869,13 @@ static void serve_listener(int listener)
 }
 
 // WAIT_P1 / WAIT_P2: admit connections until both slots have joined.
-static void wait_for_players(int listener)
+// Returns -1 if Ctrl-C was pressed: no game is in progress, so exit now.
+static int wait_for_players(int listener)
 {
 	log_msg("Waiting for players...");
 	for (;;) {
+		if (exit_requested)
+			return -1;
 		serve_listener(listener);
 		for (int i = 0; i < 2; i++) {
 			if (liveness(i) == SLOT_DEAD) {
@@ -881,7 +884,7 @@ static void wait_for_players(int listener)
 			}
 		}
 		if (liveness(0) == SLOT_JOINED && liveness(1) == SLOT_JOINED)
-			return;
+			return 0;
 	}
 }
 
@@ -990,12 +993,19 @@ int main(int argc, char **argv)
 
 	for (;;) {
 		atomic_store_explicit(&owner, MAIN, memory_order_release);
-		wait_for_players(listener);
+		if (wait_for_players(listener) < 0) {
+			log_msg("Ctrl-C received with no game in progress: exiting");
+			for (int i = 0; i < 2; i++) // Send DISCONNECT to any waiting client
+				stop_worker(i);
+			close(listener);
+			return 0;
+		}
 		init_game();
 
 		// TURN / CLASSIFY run in the workers; refuse extra connections, admit
 		// returning players, and run out the grace period of absent ones
 		while (atomic_load_explicit(&owner, memory_order_acquire) != MAIN) {
+			note_exit_request();
 			serve_listener(listener);
 			expire_absent();
 		}

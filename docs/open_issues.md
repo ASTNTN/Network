@@ -26,3 +26,8 @@ Specification gaps and ambiguities found during implementation. Each entry is **
 **Status:** Resolved (2026-12-06)
 **Where:** `src/server.c` (`finish_game`)
 **Decision:** acceptable as implemented. If the game ends while a player is away, that player's `END` (result and score) is dropped. If they rerun the client afterwards, they join a new game.
+
+## ISSUE-06 — Ctrl-C ignored while waiting for players
+**Status:** Resolved (2026-12-07)
+**Where:** `src/server.c` (`wait_for_players`, `main`), `sprint_1_fsm.md`, `sprint_0_sow.md` §Interrupts, `sprint_2_concurrency.md`
+**Decision:** the specs had `EXIT` take effect only at `CLEANUP`, so a server with no game in progress never exited on Ctrl-C. Now Ctrl-C in `WAIT_P1`/`WAIT_P2` sends `DISCONNECT` to any waiting client and exits immediately. During a game it still waits for the game to complete.

@@ -144,7 +144,7 @@ The release/acquire pair guarantees that the worker sees the payload written in 
 
 ### Signals
 
-The server process ignores `SIGPIPE`, so writing to a closed socket returns an error (`EPIPE`) instead of killing the process. Every worker thread blocks `SIGINT` with `pthread_sigmask` before it starts, so only the main thread receives it. The main thread's `SIGINT` handler only sets a flag (`volatile sig_atomic_t exit_requested`). Nothing else happens until `CLEANUP`, where the main thread exits if the flag is set. Ctrl-C therefore never interrupts a game. Any other way of stopping the server is left to the clients' keepalive timeouts.
+The server process ignores `SIGPIPE`, so writing to a closed socket returns an error (`EPIPE`) instead of killing the process. Every worker thread blocks `SIGINT` with `pthread_sigmask` before it starts, so only the main thread receives it. The main thread's `SIGINT` handler only sets a flag (`volatile sig_atomic_t exit_requested`). While waiting for players (`WAIT_P1`/`WAIT_P2`) the main thread checks the flag on every pass of its poll loop; if it is set, it stops any worker (which sends `DISCONNECT` to its waiting client) and exits. Once a game has started, nothing else happens until `CLEANUP`, where the main thread exits if the flag is set. Ctrl-C therefore never interrupts a game. Any other way of stopping the server is left to the clients' keepalive timeouts.
 
 ### Refused Connections
 

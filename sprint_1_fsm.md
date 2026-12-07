@@ -23,7 +23,7 @@ A connection that has been accepted but hasn't yet joined with a valid `CONNECT`
 
 "Tick" is every `KEEPALIVE_INTERVAL_MS` (one second), and a "keepalive timeout" is `KEEPALIVE_TIMEOUT_MS` (one minute) without any message from that peer. Both are defined in `shared/timing.h`.
 
-The server ignores Ctrl-C (`SIGINT`) except to set `EXIT`, which takes effect only at `CLEANUP`, after the current game completes.
+Ctrl-C (`SIGINT`) sets `EXIT`. In `WAIT_P1` and `WAIT_P2` no game is in progress, so the server sends `DISCONNECT` to `C1` if set and exits at once. From `INIT` on, `EXIT` takes effect only at `CLEANUP`, after the current game completes.
 
 During a game, a client whose connection drops without `DISCONNECT` is *away* (`TEMPORARILY_DISCONNECTED`). The server stays in `TURN` and holds the game for `RECONNECT_GRACE_MS` (one minute), waiting for the player to rejoin (see `sprint_1_protocol.md`, Disconnects & Reconnection).
 
@@ -54,6 +54,8 @@ In every state:
 	- ignore
 - on other message:
 	- send `ERROR` (`ERR_UNEXPECTED_MESSAGE`)
+- on `EXIT` (Ctrl-C):
+	- exit
 
 `WAIT_P2`:
 - on tick:
@@ -81,6 +83,9 @@ In every state:
 - on TCP error from `C1`:
 	- clear `C1`
 	- go to `WAIT_P1`
+- on `EXIT` (Ctrl-C):
+	- send `DISCONNECT` to `C1`
+	- exit
 
 `INIT`:
 - initialize game state with the standard layout
@@ -217,6 +222,7 @@ stateDiagram-v2
 	WAIT_P1 --> WAIT_P1 : KEEPALIVE -> reset that connection's keepalive timer
 	WAIT_P1 --> WAIT_P1 : ERROR / DRAW -> ignore
 	WAIT_P1 --> WAIT_P1 : Other message -> send ERROR (ERR_UNEXPECTED_MESSAGE)
+	WAIT_P1 --> [*] : EXIT (Ctrl-C) -> exit
 
 	%% WAIT_P2
 	WAIT_P2 --> INIT : CONNECT from not C1, valid new ID -> assign C2, send ACCEPT
@@ -227,6 +233,7 @@ stateDiagram-v2
 	WAIT_P2 --> WAIT_P2 : ERROR / DRAW -> ignore
 	WAIT_P2 --> WAIT_P2 : Other message -> send ERROR (ERR_UNEXPECTED_MESSAGE)
 	WAIT_P2 --> WAIT_P1 : DISCONNECT / timeout / EOF / TCP error from C1 -> clear C1
+	WAIT_P2 --> [*] : EXIT (Ctrl-C) -> send DISCONNECT to C1, exit
 
 	%% INIT
 	INIT --> TURN : Initialize state (standard layout), set clocks, turn 0, assign ACTIVE randomly (white), send START (with colour), send GO (time) to ACTIVE

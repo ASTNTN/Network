@@ -41,7 +41,7 @@ The client asks for a player ID (1–15 printable characters), waits for a secon
 - `help`
 - `quit` — leave; **during a game this is a forfeit**
 
-The server ignores Ctrl-C until the current game finishes, then exits.
+Ctrl-C stops the server at once if no game is in progress (a waiting client is disconnected). During a game, the server finishes the game first, then exits.
 
 ## Stateful Disconnect & Reconnect
 
