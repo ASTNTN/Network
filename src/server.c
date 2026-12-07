@@ -157,6 +157,26 @@ static unsigned time_left(int i)
 	return left < 1 ? 1 : (unsigned)left;
 }
 
+// Symbolic name of an errno value. Portable stand-in for glibc's
+// strerrorname_np (absent from musl, e.g. Alpine): covers the errors a
+// socket read/write/poll can report, NULL otherwise.
+static const char *errno_name(int e)
+{
+	switch (e) {
+#define E(x) case x: return #x;
+	E(EAGAIN) E(EBADF) E(ECONNABORTED) E(ECONNREFUSED) E(ECONNRESET)
+	E(EFAULT) E(EHOSTDOWN) E(EHOSTUNREACH) E(EINTR) E(EINVAL) E(EIO)
+	E(EMFILE) E(EMSGSIZE) E(ENETDOWN) E(ENETRESET) E(ENETUNREACH)
+	E(ENFILE) E(ENOBUFS) E(ENOMEM) E(ENOTCONN) E(ENOTSOCK) E(EPIPE)
+	E(EPROTO) E(ETIMEDOUT)
+#if EWOULDBLOCK != EAGAIN
+	E(EWOULDBLOCK)
+#endif
+#undef E
+	default: return NULL;
+	}
+}
+
 // Describe the last socket failure: errno is 0 after an orderly close (EOF).
 static void describe_errno(char *buf, size_t cap, const char *what)
 {
@@ -164,8 +184,11 @@ static void describe_errno(char *buf, size_t cap, const char *what)
 	if (e == 0) {
 		snprintf(buf, cap, "%s: connection closed by peer (EOF)", what);
 	} else {
-		const char *name = strerrorname_np(e);
-		snprintf(buf, cap, "%s: %s (%s)", what, strerror(e), name ? name : "?");
+		const char *name = errno_name(e);
+		if (name)
+			snprintf(buf, cap, "%s: %s (%s)", what, strerror(e), name);
+		else
+			snprintf(buf, cap, "%s: %s (errno %d)", what, strerror(e), e);
 	}
 }
 
