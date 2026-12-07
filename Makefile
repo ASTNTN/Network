@@ -7,7 +7,7 @@ SHARED_SRC = shared/engine.c shared/net.c
 SHARED_HDR = shared/engine.h shared/protocol.h shared/net.h shared/timing.h
 CLI        = src/cli.c src/cli.h
 
-.PHONY: all test e2e e2e-grace clean
+.PHONY: all test e2e e2e-grace example clean
 
 all: server client $(BUILD)/test_engine
 
@@ -25,6 +25,9 @@ e2e: server client
 
 e2e-grace: server client
 	python3 tests/reconnect_test.py --grace
+
+example: server client
+	python3 tests/example_game.py --delay 0.5
 
 $(BUILD)/test_engine: tests/test_engine.c shared/engine.c shared/engine.h shared/protocol.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_engine.c shared/engine.c

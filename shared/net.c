@@ -4,7 +4,9 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #include <time.h>
 
 long long now_ms(void)
@@ -49,6 +51,28 @@ int send_msg(int fd, u8 type, const void *payload, size_t len)
 int send_msg_nowait(int fd, u8 type, const void *payload, size_t len)
 {
 	return send_flags(fd, type, payload, len, MSG_DONTWAIT);
+}
+
+void close_gracefully(int fd, int timeout_ms)
+{
+	shutdown(fd, SHUT_WR);
+	long long deadline = now_ms() + timeout_ms;
+	for (;;) {
+		long long left = deadline - now_ms();
+		if (left <= 0)
+			break;
+		struct pollfd pfd = {fd, POLLIN, 0};
+		int n = poll(&pfd, 1, (int)left);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		u8 scratch[512];
+		ssize_t got = recv(fd, scratch, sizeof scratch, MSG_DONTWAIT);
+		if (got == 0 || (got < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+			break; // The peer has closed (or reset): nothing more can be lost
+	}
+	close(fd);
 }
 
 void reader_init(struct Reader *r)

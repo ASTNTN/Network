@@ -21,6 +21,14 @@ int send_msg(int fd, u8 type, const void *payload, size_t len);
 // As send_msg(), but never blocks: returns -1 if it can't send at once.
 int send_msg_nowait(int fd, u8 type, const void *payload, size_t len);
 
+// Close a connection after sending our last message without losing it.
+// close() with unread bytes in the receive buffer (e.g. a keepalive) makes
+// TCP send a reset and discard anything still queued to send, such as an END
+// held back by Nagle's algorithm on a slow link. Instead: send FIN after the
+// data (shutdown), read and discard until the peer closes or `timeout_ms`
+// passes, then close.
+void close_gracefully(int fd, int timeout_ms);
+
 // One complete message.
 struct Msg {
 	u8 type;

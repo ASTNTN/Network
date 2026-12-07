@@ -18,7 +18,10 @@ make            # builds ./server, ./client and build/test_engine
 make test       # rules-engine and wire-format unit tests
 make e2e        # end-to-end disconnect/reconnect test on localhost (about 5 s)
 make e2e-grace  # the same, plus the 60-second grace-period forfeit
+make example    # scripted example game: Morphy's "Opera Game" (1858), ending in checkmate
 ```
+
+`tests/example_game.py` plays a complete, historically accurate game through the real server and two clients. It includes captures, checks, queenside castling (`e1c1`) and checkmate, plus a move typed out of turn and an illegal move that the server refuses. Useful options: `--delay 1.5 --echo` (slow, showing both clients' screens), `--reconnect` (White is dropped with Ctrl-C after move 10 and resumes), `--server-verbose` / `--client-verbose`, and `--host server.stanton.edu --port 8080 --no-server` to play against a server that is already running.
 
 ## Running
 
@@ -72,6 +75,7 @@ shared/engine.c, .h      Chess rules engine shared by client and server
 shared/timing.h          Keepalive, message, poll and reconnect-grace timings
 tests/test_engine.c      Unit tests (engine, wire format)
 tests/reconnect_test.py  End-to-end reconnect test (real server + clients)
+tests/example_game.py    Scripted example game (the Opera Game) through the real server and clients
 
 sprint_0_sow.md          Statement of Work
 sprint_1_protocol.md     Application protocol blueprint

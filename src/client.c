@@ -293,7 +293,7 @@ static void fatal(struct Client *c, u8 code, const char *why)
 	struct Error e = {code};
 	client_send(c, MSG_ERROR, &e, sizeof e);
 	client_send(c, MSG_DISCONNECT, NULL, 0);
-	close(c->fd);
+	close_gracefully(c->fd, CLOSE_LINGER_MS); // So the server gets DISCONNECT, not a reset
 	token_forget(c);
 	exit(1);
 }
@@ -302,7 +302,7 @@ static void fatal(struct Client *c, u8 code, const char *why)
 static void quit(struct Client *c)
 {
 	client_send(c, MSG_DISCONNECT, NULL, 0);
-	close(c->fd);
+	close_gracefully(c->fd, CLOSE_LINGER_MS); // So the server gets DISCONNECT, not a reset
 	token_forget(c);
 	if (in_game(c))
 		printf("\nYou left the game. Leaving counts as a forfeit.\n");
@@ -514,7 +514,7 @@ static void handle_end(struct Client *c, const struct Msg *m)
 		printf(" %s's material points: %u.", c->opponent, c->g.points[!c->color]);
 	printf("\n");
 	client_send(c, MSG_DISCONNECT, NULL, 0);
-	close(c->fd);
+	close_gracefully(c->fd, CLOSE_LINGER_MS); // So the server gets DISCONNECT, not a reset
 	token_forget(c);
 	exit(0);
 }

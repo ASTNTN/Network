@@ -290,7 +290,8 @@ static void client_lost(struct Worker *w, const char *why, int resumable)
 {
 	if (!w->alive)
 		return;
-	close(w->sock);
+	if (w->sock >= 0)
+		close(w->sock);
 	w->alive = 0;
 	if (resumable && w->in_game) {
 		atomic_fetch_and_explicit(&draw_state, ~3u, memory_order_acq_rel); // Offers lapse
@@ -350,6 +351,10 @@ static void fatal_error(struct Worker *w, u8 code, const char *why)
 {
 	send_error(w, code);
 	send_or_die(w, MSG_DISCONNECT, NULL, 0);
+	if (w->alive) {
+		close_gracefully(w->sock, CLOSE_LINGER_MS);
+		w->sock = -1;
+	}
 	client_dead(w, why);
 }
 
@@ -460,7 +465,7 @@ static void flush_outbox(struct Worker *w)
 		if (w->alive) {
 			trace_msg(slot_name(w->i), "<-", MSG_DISCONNECT, NULL, 0);
 			send_msg(w->sock, MSG_DISCONNECT, NULL, 0);
-			close(w->sock);
+			close_gracefully(w->sock, CLOSE_LINGER_MS); // END must not be lost to a reset
 			w->alive = 0;
 		}
 		pthread_exit(NULL);
@@ -776,7 +781,7 @@ static void reject(int sock, u8 code)
 	struct Error e = {code};
 	if (send_msg_nowait(sock, MSG_ERROR, &e, sizeof e) == 0)
 		send_msg_nowait(sock, MSG_DISCONNECT, NULL, 0);
-	close(sock);
+	close_gracefully(sock, REFUSE_LINGER_MS); // The unread CONNECT would otherwise cause a reset
 }
 
 static void refuse(int sock)

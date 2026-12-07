@@ -19,6 +19,15 @@
 // time, or the connection is considered dead.
 #define MESSAGE_TIMEOUT_MS    10000
 
+// After sending its last message (END, DISCONNECT, a refusal), a peer
+// waits up to this long for the other side to close before closing itself,
+// so the last message isn't lost to a TCP reset (see close_gracefully()).
+#define CLOSE_LINGER_MS       5000
+
+// The same for the server's main thread when it refuses a connection; kept
+// short because the main thread also runs the grace timers.
+#define REFUSE_LINGER_MS      200
+
 // Longest wait in poll() before a thread checks its other duties
 // (outbox flags, ownership, clocks, keepalives).
 #define POLL_MS               50
