@@ -32,7 +32,10 @@ make e2e-grace  # the same, plus the 60-second grace-period forfeit
 | `server` | `-p PORT` | TCP port to listen on (1–65535), on all interfaces (`0.0.0.0`) |
 | `client` | `-i HOSTNAME` | Server DNS hostname (or IPv4 address), resolved with `getaddrinfo()` |
 | `client` | `-p PORT` | Server TCP port |
+| both | `-v` | Verbose: log events with the time since startup (see below) |
 | both | `-h` | Show help |
+
+**Verbose mode (`-v`).** The server adds timestamped lines (`[server +12.345]`) to its log. They show each accepted or refused connection with the peer's address, every message except keepalives (`Alice <- GO` was sent to Alice, `Alice -> MOVE` came from her), FSM state changes, turn hand-offs and slots being cleared. A client that has sent nothing is reported every 5 seconds, with the time left before its keepalive timeout. So is the grace time left for an away player. The client writes the same kind of trace to **stderr** (`[debug +1.234]`), so it doesn't mix with the board: DNS resolution, `connect()` timing, the session token file, messages, state changes and a silent server. Use `./client -v -i server.stanton.edu -p 8080 2>client.log` and `tail -f client.log` in another terminal.
 
 The client asks for a player ID (1–15 printable characters), waits for a second player, and then plays. These commands are available in game:
 

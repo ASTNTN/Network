@@ -15,6 +15,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -108,19 +109,74 @@ static void on_sigint(int sig)
 	exit_requested = 1;
 }
 
-static void log_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void log_msg(const char *fmt, ...)
+/* ---- Logging ---- */
+
+static int verbose;        // -v: also log protocol events (set before any thread starts)
+static long long start_ms; // For the elapsed time on verbose lines
+
+// How often a silent peer is reported in verbose mode.
+#define SILENCE_REPORT_MS 5000
+
+static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void log_line(int detail, const char *fmt, va_list ap)
 {
-	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-	va_list ap;
-	va_start(ap, fmt);
-	pthread_mutex_lock(&lock);
-	fputs("[server] ", stdout);
+	pthread_mutex_lock(&log_lock);
+	if (detail) {
+		long long t = now_ms() - start_ms;
+		printf("[server +%lld.%03lld] ", t / 1000, t % 1000);
+	} else {
+		fputs("[server] ", stdout);
+	}
 	vprintf(fmt, ap);
 	fputc('\n', stdout);
 	fflush(stdout);
-	pthread_mutex_unlock(&lock);
+	pthread_mutex_unlock(&log_lock);
+}
+
+static void log_msg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void log_msg(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	log_line(0, fmt, ap);
 	va_end(ap);
+}
+
+// Verbose-mode event: printed only with -v, with the time since startup.
+static void vlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void vlog(const char *fmt, ...)
+{
+	if (!verbose)
+		return;
+	va_list ap;
+	va_start(ap, fmt);
+	log_line(1, fmt, ap);
+	va_end(ap);
+}
+
+// "ip:port" of a socket's peer, for logs.
+static void peer_name(int fd, char *buf, size_t cap)
+{
+	struct sockaddr_in a;
+	socklen_t len = sizeof a;
+	char ip[INET_ADDRSTRLEN] = "?";
+	if (getpeername(fd, (struct sockaddr *)&a, &len) == 0 && a.sin_family == AF_INET) {
+		inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip);
+		snprintf(buf, cap, "%s:%u", ip, ntohs(a.sin_port));
+	} else {
+		snprintf(buf, cap, "unknown peer");
+	}
+}
+
+// Verbose trace of one message; keepalives are left out (one per second each way).
+static void trace_msg(const char *who, const char *dir, u8 type, const void *payload, size_t len)
+{
+	if (!verbose || type == MSG_KEEPALIVE)
+		return;
+	char text[160];
+	msg_describe(type, payload, len, text, sizeof text);
+	vlog("%s %s %s", who, dir, text);
 }
 
 static const char *slot_name(int i)
@@ -203,6 +259,7 @@ struct Worker {
 	int clock_running;   // This client's turn has started (GO sent, or due while away)
 	unsigned sent_moves; // History entries already sent to this client as UPDATE
 	long long last_rx, last_keepalive;
+	long long next_silence_report; // Verbose: when to next report that nothing has arrived
 	struct Reader rd;
 };
 
@@ -219,6 +276,8 @@ static void end_game(struct Worker *w, int result)
 {
 	winner = result;
 	w->clock_running = 0;
+	vlog("%s: game decided (%s); state handed to the main thread for FINISH", slot_name(w->i),
+	     result == TIE ? "tie" : slot_name(result));
 	atomic_store_explicit(&owner, MAIN, memory_order_release);
 }
 
@@ -258,11 +317,18 @@ static void client_dead(struct Worker *w, const char *why)
 
 static void send_or_die(struct Worker *w, u8 type, const void *payload, size_t len)
 {
-	if (w->alive && send_msg(w->sock, type, payload, len) < 0) {
+	if (!w->alive)
+		return;
+	trace_msg(slot_name(w->i), "<-", type, payload, len);
+	long long t = now_ms();
+	if (send_msg(w->sock, type, payload, len) < 0) {
 		char why[128];
 		describe_errno(why, sizeof why, "send failed");
 		client_lost(w, why, 1);
+		return;
 	}
+	if (now_ms() - t >= 1000) // The socket's send buffer was full: the peer isn't acknowledging
+		vlog("%s: sending %s blocked for %lld ms", slot_name(w->i), msg_name(type), now_ms() - t);
 }
 
 // Send every move this client hasn't seen yet.
@@ -320,6 +386,7 @@ static void resume(struct Worker *w)
 	w->alive = 1;
 	w->in_game = 1;
 	w->last_rx = w->last_keepalive = now_ms();
+	w->next_silence_report = w->last_rx + SILENCE_REPORT_MS;
 	reader_init(&w->rd);
 
 	unsigned len = atomic_load_explicit(&history_len, memory_order_acquire);
@@ -389,7 +456,9 @@ static void flush_outbox(struct Worker *w)
 		w->in_game = 0;
 	}
 	if (p & PEND_DISCONNECT) {
+		vlog("%s: worker stopping (CLEANUP)", slot_name(w->i));
 		if (w->alive) {
+			trace_msg(slot_name(w->i), "<-", MSG_DISCONNECT, NULL, 0);
 			send_msg(w->sock, MSG_DISCONNECT, NULL, 0);
 			close(w->sock);
 			w->alive = 0;
@@ -509,6 +578,8 @@ static void handle_move(struct Worker *w, const struct Msg *m)
 	atomic_store_explicit(&draw_state, draw_turn() << 2, memory_order_release); // Offers lapse
 	w->clock_running = 0;
 	turn_start = now_ms(); // Reset again at GO; keeps time_left() honest in between
+	vlog("Turn %u passes to %s (%s charged %u s, %u s left)", len + 1, slot_name(w->opp),
+	     slot_name(w->i), charge, clock_left[w->i]);
 	atomic_store_explicit(&owner, (u8)(CLIENT_1 + w->opp), memory_order_release);
 	queue(w->opp, PEND_UPDATE | PEND_GO);
 }
@@ -601,6 +672,8 @@ static void read_messages(struct Worker *w)
 			return;
 		}
 		w->last_rx = now_ms();
+		w->next_silence_report = w->last_rx + SILENCE_REPORT_MS;
+		trace_msg(slot_name(w->i), "->", m.type, m.payload, m.len);
 		handle_message(w, &m);
 		if (!w->alive)
 			return;
@@ -616,7 +689,9 @@ static void *worker_main(void *arg)
 	w.sock = slots[w.i].sock;
 	w.alive = 1;
 	w.last_rx = w.last_keepalive = now_ms();
+	w.next_silence_report = w.last_rx + SILENCE_REPORT_MS;
 	reader_init(&w.rd);
+	vlog("slot %d: worker started", w.i + 1);
 
 	for (;;) {
 		struct pollfd pfd = {w.sock, POLLIN, 0};
@@ -636,6 +711,11 @@ static void *worker_main(void *arg)
 		    && now - w.last_keepalive >= KEEPALIVE_INTERVAL_MS) {
 			send_or_die(&w, MSG_KEEPALIVE, NULL, 0);
 			w.last_keepalive = now;
+		}
+		if (verbose && now >= w.next_silence_report && now - w.last_rx < KEEPALIVE_TIMEOUT_MS) {
+			vlog("%s: nothing received for %lld s (keepalive timeout in %lld s)", slot_name(w.i),
+			     (now - w.last_rx) / 1000, (KEEPALIVE_TIMEOUT_MS - (now - w.last_rx)) / 1000);
+			w.next_silence_report += SILENCE_REPORT_MS;
 		}
 		if (now - w.last_rx >= KEEPALIVE_TIMEOUT_MS)
 			client_lost(&w, "keepalive timeout", 1);
@@ -672,6 +752,8 @@ static void start_worker(int i, int sock)
 
 static void stop_worker(int i)
 {
+	if (slots[i].running || liveness(i) != SLOT_EMPTY)
+		vlog("%s: clearing slot %d", slot_name(i), i + 1);
 	if (slots[i].running) {
 		queue(i, PEND_DISCONNECT);
 		pthread_join(slots[i].thread, NULL);
@@ -688,6 +770,9 @@ static void stop_worker(int i)
 // Refused Connections: no worker owns this socket, so the main thread writes it.
 static void reject(int sock, u8 code)
 {
+	char peer[48];
+	peer_name(sock, peer, sizeof peer);
+	vlog("%s <- ERROR 0x%02x (%s), DISCONNECT, close", peer, code, error_str(code));
 	struct Error e = {code};
 	if (send_msg_nowait(sock, MSG_ERROR, &e, sizeof e) == 0)
 		send_msg_nowait(sock, MSG_DISCONNECT, NULL, 0);
@@ -726,10 +811,15 @@ static void drop_candidate(u8 code, const char *why)
 static void accept_one(int listener)
 {
 	int sock = accept(listener, NULL, NULL);
-	if (sock < 0)
+	if (sock < 0) {
+		vlog("accept failed: %s", strerror(errno));
 		return;
+	}
+	char peer[48];
+	peer_name(sock, peer, sizeof peer);
 	for (int i = 0; i < 2; i++) {
 		if (liveness(i) == SLOT_EMPTY) {
+			vlog("Connection from %s: assigned to slot %d, waiting for its CONNECT", peer, i + 1);
 			start_worker(i, sock);
 			return;
 		}
@@ -739,8 +829,10 @@ static void accept_one(int listener)
 		reader_init(&candidate.rd);
 		candidate.deadline = now_ms() + MESSAGE_TIMEOUT_MS;
 		log_msg("New connection while a player is away: waiting for its CONNECT");
+		vlog("Rejoin candidate is %s", peer);
 		return;
 	}
+	vlog("Connection from %s: both slots taken (slot 1 %s, slot 2 %s)", peer, slot_name(0), slot_name(1));
 	refuse(sock);
 }
 
@@ -791,6 +883,7 @@ static void try_rejoin(const struct Msg *m)
 static void read_candidate(void)
 {
 	if (reader_fill(&candidate.rd, candidate.fd) < 0) {
+		vlog("Rejoin candidate closed its connection before CONNECT");
 		close(candidate.fd);
 		candidate.fd = -1;
 		return;
@@ -804,6 +897,8 @@ static void read_candidate(void)
 			drop_candidate(ERR_UNKNOWN_TYPE, "unknown message type");
 			return;
 		}
+		if (st == READ_MSG)
+			trace_msg("rejoin candidate", "->", m.type, m.payload, m.len);
 		if (st == READ_MSG && m.type == MSG_KEEPALIVE)
 			continue;
 		if (st == READ_MSG && m.type == MSG_CONNECT)
@@ -830,7 +925,18 @@ static void mark_dead(int i)
  */
 static void expire_absent(void)
 {
+	static long long next_report[2];
 	for (int i = 0; i < 2; i++) {
+		if (verbose && liveness(i) == SLOT_AWAY) {
+			long long away = now_ms() - atomic_load_explicit(&slots[i].away_since, memory_order_relaxed);
+			if (away < SILENCE_REPORT_MS)
+				next_report[i] = SILENCE_REPORT_MS;
+			else if (away >= next_report[i] && away < RECONNECT_GRACE_MS) {
+				vlog("%s away for %lld s: %lld s of grace left", slot_name(i), away / 1000,
+				     (RECONNECT_GRACE_MS - away) / 1000);
+				next_report[i] += SILENCE_REPORT_MS;
+			}
+		}
 		if (liveness(i) != SLOT_AWAY
 		    || now_ms() - atomic_load_explicit(&slots[i].away_since, memory_order_relaxed) < RECONNECT_GRACE_MS)
 			continue;
@@ -873,7 +979,15 @@ static void serve_listener(int listener)
 static int wait_for_players(int listener)
 {
 	log_msg("Waiting for players...");
+	int shown = -1; // Verbose: the WAIT state last reported
 	for (;;) {
+		int joined = (liveness(0) == SLOT_JOINED) + (liveness(1) == SLOT_JOINED);
+		if (joined != shown) {
+			vlog("State %s (slot 1 %s, slot 2 %s)", joined ? "WAIT_P2" : "WAIT_P1",
+			     liveness(0) == SLOT_EMPTY ? "empty" : slot_name(0),
+			     liveness(1) == SLOT_EMPTY ? "empty" : slot_name(1));
+			shown = joined;
+		}
 		if (exit_requested)
 			return -1;
 		serve_listener(listener);
@@ -890,6 +1004,7 @@ static int wait_for_players(int listener)
 
 static void init_game(void)
 {
+	vlog("State INIT");
 	game_load_fen(&game, STANDARD_FEN);
 	int active = rand() % 2;
 	color_of[active] = WHITE;
@@ -911,6 +1026,7 @@ static void init_game(void)
 	log_msg("Game started: %s (white) vs %s (black)", slot_name(active), slot_name(!active));
 
 	turn_start = now_ms();
+	vlog("State TURN: %s moves first", slot_name(active));
 	// Ownership is handed over before GO is queued
 	atomic_store_explicit(&owner, (u8)(CLIENT_1 + active), memory_order_release);
 	queue(!active, PEND_START);
@@ -958,8 +1074,10 @@ static int open_listener(int port)
 
 static void usage(FILE *f)
 {
-	fprintf(f, "Usage: server -p PORT\n"
+	fprintf(f, "Usage: server -p PORT [-v]\n"
 	           "  -p PORT  TCP port to listen on (1-65535), on all interfaces (0.0.0.0)\n"
+	           "  -v       Verbose: log connections, messages (except keepalives), state changes\n"
+	           "           and silent peers, with the time since startup\n"
 	           "  -h       Show this help\n");
 }
 
@@ -977,6 +1095,8 @@ int main(int argc, char **argv)
 		break;
 	}
 
+	verbose = args.verbose;
+	start_ms = now_ms();
 	signal(SIGPIPE, SIG_IGN);
 	struct sigaction sa = {0};
 	sa.sa_handler = on_sigint;
@@ -990,6 +1110,9 @@ int main(int argc, char **argv)
 	if (listener < 0)
 		return 1;
 	log_msg("Listening on 0.0.0.0:%d", args.port);
+	vlog("Verbose mode: keepalive every %d ms, timeout %d s, grace %d s, message timeout %d s",
+	     KEEPALIVE_INTERVAL_MS, KEEPALIVE_TIMEOUT_MS / 1000, RECONNECT_GRACE_MS / 1000,
+	     MESSAGE_TIMEOUT_MS / 1000);
 
 	for (;;) {
 		atomic_store_explicit(&owner, MAIN, memory_order_release);
@@ -1011,7 +1134,9 @@ int main(int argc, char **argv)
 		}
 
 		drop_candidate(ERR_NO_SESSION, "the game is over");
+		vlog("State FINISH");
 		finish_game();                   // FINISH
+		vlog("State CLEANUP");
 		for (int i = 0; i < 2; i++)      // CLEANUP
 			stop_worker(i);
 		if (exit_requested) {

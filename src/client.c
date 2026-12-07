@@ -20,6 +20,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,7 @@ struct Client {
 	enum State st;
 	struct Reader rd;
 	long long last_rx, last_keepalive;
+	long long next_silence_report; // Verbose: when to next report that nothing has arrived
 
 	u8 id[ID_MAX_SIZE];
 	u8 token[TOKEN_SIZE]; // Session token: all zero for a new player
@@ -58,6 +60,69 @@ struct Client {
 
 static volatile sig_atomic_t interrupted;
 static struct Client *client; // For exit paths that don't take a client
+
+/* ---- Verbose logging (-v): to stderr, so it can be redirected away from the game ---- */
+
+static int verbose;
+static long long start_ms;
+
+// How often a silent server is reported in verbose mode.
+#define SILENCE_REPORT_MS 5000
+
+static void vlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void vlog(const char *fmt, ...)
+{
+	if (!verbose)
+		return;
+	long long t = now_ms() - start_ms;
+	va_list ap;
+	va_start(ap, fmt);
+	fprintf(stderr, "[debug +%lld.%03lld] ", t / 1000, t % 1000);
+	vfprintf(stderr, fmt, ap);
+	fputc('\n', stderr);
+	va_end(ap);
+}
+
+// Trace one message; keepalives are left out (one per second each way).
+static void trace_msg(const char *dir, u8 type, const void *payload, size_t len)
+{
+	if (!verbose || type == MSG_KEEPALIVE)
+		return;
+	char text[160];
+	msg_describe(type, payload, len, text, sizeof text);
+	vlog("%s %s", dir, text);
+}
+
+static const char *state_name(enum State st)
+{
+	switch (st) {
+	case PAIR:   return "PAIR";
+	case RESUME: return "RESUME";
+	case WAIT:   return "WAIT";
+	case TURN:   return "TURN";
+	}
+	return "?";
+}
+
+static void set_state(struct Client *c, enum State st)
+{
+	if (c->st != st)
+		vlog("State %s -> %s", state_name(c->st), state_name(st));
+	c->st = st;
+}
+
+// Send and trace one message. Returns send_msg()'s result.
+static int client_send(struct Client *c, u8 type, const void *payload, size_t len)
+{
+	trace_msg("sent", type, payload, len);
+	long long t = now_ms();
+	int rc = send_msg(c->fd, type, payload, len);
+	if (rc < 0)
+		vlog("Sending %s failed: %s", msg_name(type), strerror(errno));
+	else if (now_ms() - t >= 1000) // The send buffer was full: the server isn't acknowledging
+		vlog("Sending %s blocked for %lld ms", msg_name(type), now_ms() - t);
+	return rc;
+}
 
 static void on_sigint(int sig)
 {
@@ -95,10 +160,16 @@ static void token_load(struct Client *c)
 	if (token_path(c->id, path, sizeof path, 0) < 0)
 		return;
 	FILE *f = fopen(path, "rb");
-	if (!f)
+	if (!f) {
+		vlog("No saved session token at %s", path);
 		return;
-	if (fread(c->token, 1, TOKEN_SIZE, f) != TOKEN_SIZE)
+	}
+	if (fread(c->token, 1, TOKEN_SIZE, f) != TOKEN_SIZE) {
+		vlog("Ignoring a short session token file at %s", path);
 		memset(c->token, 0, TOKEN_SIZE);
+	} else {
+		vlog("Loaded the session token from %s", path);
+	}
 	fclose(f);
 }
 
@@ -110,10 +181,13 @@ static void token_save(const struct Client *c)
 	mode_t old = umask(077);
 	FILE *f = fopen(path, "wb");
 	umask(old);
-	if (!f)
+	if (!f) {
+		vlog("Could not save the session token to %s: %s", path, strerror(errno));
 		return;
+	}
 	fwrite(c->token, 1, TOKEN_SIZE, f);
 	fclose(f);
+	vlog("Saved the session token to %s", path);
 }
 
 // The session is over (game ended, forfeited, or refused): forget the token.
@@ -121,8 +195,8 @@ static void token_forget(struct Client *c)
 {
 	char path[512];
 	memset(c->token, 0, TOKEN_SIZE);
-	if (token_path(c->id, path, sizeof path, 0) == 0)
-		unlink(path);
+	if (token_path(c->id, path, sizeof path, 0) == 0 && unlink(path) == 0)
+		vlog("Removed the session token %s", path);
 }
 
 static int has_token(const struct Client *c)
@@ -202,7 +276,7 @@ static void lost_server(const char *why)
 
 static void send_or_exit(struct Client *c, u8 type, const void *payload, size_t len)
 {
-	if (send_msg(c->fd, type, payload, len) < 0)
+	if (client_send(c, type, payload, len) < 0)
 		lost_server("Lost the connection to the server.");
 }
 
@@ -217,8 +291,8 @@ static void fatal(struct Client *c, u8 code, const char *why)
 {
 	printf("\n[ERROR] %s (%s). Disconnecting.\n", why, error_str(code));
 	struct Error e = {code};
-	send_msg(c->fd, MSG_ERROR, &e, sizeof e);
-	send_msg(c->fd, MSG_DISCONNECT, NULL, 0);
+	client_send(c, MSG_ERROR, &e, sizeof e);
+	client_send(c, MSG_DISCONNECT, NULL, 0);
 	close(c->fd);
 	token_forget(c);
 	exit(1);
@@ -227,7 +301,7 @@ static void fatal(struct Client *c, u8 code, const char *why)
 // 'quit' is always a forfeit during a game.
 static void quit(struct Client *c)
 {
-	send_msg(c->fd, MSG_DISCONNECT, NULL, 0);
+	client_send(c, MSG_DISCONNECT, NULL, 0);
 	close(c->fd);
 	token_forget(c);
 	if (in_game(c))
@@ -296,7 +370,7 @@ static void handle_start(struct Client *c, const struct Msg *m)
 	c->color = s.color;
 	memcpy(c->opponent, s.id, ID_MAX_SIZE);
 	c->opponent[ID_MAX_SIZE - 1] = '\0';
-	c->st = TURN;
+	set_state(c, TURN);
 	printf("\nThe game has started against %s. You play %s.\n", c->opponent, color_name(c->color));
 	show_board(c);
 	if (c->color != WHITE)
@@ -325,7 +399,7 @@ static void handle_go(struct Client *c, const struct Msg *m)
 static void finish_resume(struct Client *c)
 {
 	struct StateResume *r = &c->resume;
-	c->st = TURN;
+	set_state(c, TURN);
 	unsigned mine = be16_get(r->my_clock), theirs = be16_get(r->opp_clock);
 	printf("\n=== STATE_RESUME: rejoined the game against %s ===\n", c->opponent);
 	printf("Restored %u moves. You play %s. Clocks: you %u:%02u, %s %u:%02u.\n",
@@ -345,7 +419,7 @@ static void handle_state_resume(struct Client *c, const struct Msg *m)
 	c->color = c->resume.color;
 	c->resume_start_seen = 0;
 	c->resume_left = be16_get(c->resume.moves);
-	c->st = RESUME;
+	set_state(c, RESUME);
 	printf("\nThe server held your game: restoring it...\n");
 }
 
@@ -439,7 +513,7 @@ static void handle_end(struct Client *c, const struct Msg *m)
 	if (c->st == TURN)
 		printf(" %s's material points: %u.", c->opponent, c->g.points[!c->color]);
 	printf("\n");
-	send_msg(c->fd, MSG_DISCONNECT, NULL, 0);
+	client_send(c, MSG_DISCONNECT, NULL, 0);
 	close(c->fd);
 	token_forget(c);
 	exit(0);
@@ -462,7 +536,7 @@ static void handle_message(struct Client *c, const struct Msg *m)
 		return; // Ignored in PAIR and WAIT
 	case MSG_END:
 		if (c->st == RESUME)
-			c->st = TURN; // The game ended while we were away
+			set_state(c, TURN); // The game ended while we were away
 		if (c->st != PAIR) {
 			handle_end(c, m);
 			return;
@@ -474,7 +548,7 @@ static void handle_message(struct Client *c, const struct Msg *m)
 				printf("\nNo game was being held for you; joining as a new player.\n");
 			memcpy(c->token, m->payload, TOKEN_SIZE);
 			token_save(c);
-			c->st = WAIT;
+			set_state(c, WAIT);
 			printf("\nConnected as %s. Waiting for Player 2...\n", (const char *)c->id);
 			fflush(stdout);
 			return;
@@ -518,8 +592,10 @@ static void handle_message(struct Client *c, const struct Msg *m)
 
 static void read_server(struct Client *c)
 {
-	if (reader_fill(&c->rd, c->fd) < 0)
+	if (reader_fill(&c->rd, c->fd) < 0) {
+		vlog("Receive failed: %s", errno ? strerror(errno) : "connection closed by server (EOF)");
 		lost_server("The connection to the server was closed.");
+	}
 	struct Msg m;
 	for (;;) {
 		switch (reader_next(&c->rd, &m)) {
@@ -535,6 +611,8 @@ static void read_server(struct Client *c)
 			return;
 		case READ_MSG:
 			c->last_rx = now_ms();
+			c->next_silence_report = c->last_rx + SILENCE_REPORT_MS;
+			trace_msg("received", m.type, m.payload, m.len);
 			handle_message(c, &m);
 		}
 	}
@@ -628,7 +706,10 @@ static struct sockaddr_in resolve_server(const char *host, int port)
 	struct addrinfo hints = {0}, *res;
 	hints.ai_family = AF_INET;
 	hints.ai_socktype = SOCK_STREAM;
+	vlog("Resolving '%s'...", host);
+	long long t = now_ms();
 	int rc = getaddrinfo(host, NULL, &hints, &res);
+	vlog("Resolution finished in %lld ms: %s", now_ms() - t, rc ? gai_strerror(rc) : "ok");
 	if (rc != 0) {
 		fprintf(stderr, "[ERROR] Unable to resolve DNS hostname '%s': %s.\n", host,
 		        rc == EAI_SYSTEM ? strerror(errno) : gai_strerror(rc));
@@ -638,6 +719,11 @@ static struct sockaddr_in resolve_server(const char *host, int port)
 	}
 	struct sockaddr_in addr;
 	memcpy(&addr, res->ai_addr, sizeof addr);
+	for (struct addrinfo *a = res; verbose && a; a = a->ai_next) {
+		char ip[INET_ADDRSTRLEN] = "?";
+		inet_ntop(AF_INET, &((struct sockaddr_in *)a->ai_addr)->sin_addr, ip, sizeof ip);
+		vlog("  %s address %s", a == res ? "using" : "also", ip);
+	}
 	freeaddrinfo(res);
 	addr.sin_port = htons((uint16_t)port);
 	return addr;
@@ -654,20 +740,30 @@ static int connect_server(const char *host, const struct sockaddr_in *addr)
 		fprintf(stderr, "[ERROR] Unable to create a socket: %s.\n", strerror(errno));
 		exit(1);
 	}
-	if (connect(fd, (const struct sockaddr *)addr, sizeof *addr) < 0) {
+	vlog("Connecting to %s:%d...", ip, port);
+	long long t = now_ms();
+	int rc = connect(fd, (const struct sockaddr *)addr, sizeof *addr);
+	vlog("connect() returned after %lld ms", now_ms() - t);
+	if (rc < 0) {
 		fprintf(stderr, "[ERROR] Unable to connect to %s (%s) on port %d: %s.\n", host, ip, port,
 		        strerror(errno));
 		exit(1);
 	}
 	printf("Connected to %s (%s) on port %d.\n", host, ip, port);
+	struct sockaddr_in local;
+	socklen_t llen = sizeof local;
+	if (verbose && getsockname(fd, (struct sockaddr *)&local, &llen) == 0)
+		vlog("Local endpoint port %u", ntohs(local.sin_port));
 	return fd;
 }
 
 static void usage(FILE *f)
 {
-	fprintf(f, "Usage: client -i HOSTNAME -p PORT\n"
+	fprintf(f, "Usage: client -i HOSTNAME -p PORT [-v]\n"
 	           "  -i HOSTNAME  Server DNS hostname (or IPv4 address)\n"
 	           "  -p PORT      Server TCP port (1-65535)\n"
+	           "  -v           Verbose: log DNS, connection, messages (except keepalives), state\n"
+	           "               changes and a silent server to stderr, with the time since startup\n"
 	           "  -h           Show this help\n");
 }
 
@@ -685,6 +781,8 @@ int main(int argc, char **argv)
 		break;
 	}
 
+	verbose = args.verbose;
+	start_ms = now_ms();
 	setvbuf(stdout, NULL, _IOLBF, 0); // Show every line at once, even through a pipe
 	signal(SIGPIPE, SIG_IGN);
 	struct sigaction sa = {0};
@@ -704,8 +802,10 @@ int main(int argc, char **argv)
 		printf("Found a saved session for %s: asking the server to resume it.\n", (const char *)c.id);
 	c.fd = connect_server(args.host, &addr);
 	c.st = PAIR;
+	vlog("State PAIR");
 	reader_init(&c.rd);
 	c.last_rx = c.last_keepalive = now_ms();
+	c.next_silence_report = c.last_rx + SILENCE_REPORT_MS;
 	send_connect(&c);
 
 	for (;;) {
@@ -734,6 +834,11 @@ int main(int argc, char **argv)
 		if (now - c.last_keepalive >= KEEPALIVE_INTERVAL_MS) {
 			send_or_exit(&c, MSG_KEEPALIVE, NULL, 0);
 			c.last_keepalive = now;
+		}
+		if (verbose && now >= c.next_silence_report && now - c.last_rx < KEEPALIVE_TIMEOUT_MS) {
+			vlog("Nothing received from the server for %lld s (keepalive timeout in %lld s)",
+			     (now - c.last_rx) / 1000, (KEEPALIVE_TIMEOUT_MS - (now - c.last_rx)) / 1000);
+			c.next_silence_report += SILENCE_REPORT_MS;
 		}
 		if (now - c.last_rx >= KEEPALIVE_TIMEOUT_MS)
 			lost_server("Lost contact with the server (keepalive timeout).");

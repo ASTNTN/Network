@@ -24,11 +24,16 @@ enum CliResult cli_parse(int argc, char **argv, const char *options, struct CliA
 	const char *port_text = NULL;
 	out->host = NULL;
 	out->port = 0;
+	out->verbose = 0;
 
 	for (int a = 1; a < argc; a++) {
 		const char *arg = argv[a];
 		if (strcmp(arg, "-h") == 0)
 			return CLI_HELP;
+		if (strcmp(arg, "-v") == 0) {
+			out->verbose = 1;
+			continue;
+		}
 		if (arg[0] != '-' || arg[1] == '\0' || arg[2] != '\0' || !strchr(options, arg[1])) {
 			if (arg[0] == '-')
 				fprintf(stderr, "[ERROR] Unknown option '%s'.\n", arg);

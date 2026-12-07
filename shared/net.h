@@ -63,4 +63,8 @@ const char *msg_name(u8 type);
 // Human-readable description of an ERROR code.
 const char *error_str(u8 code);
 
+// One-line summary of a message for verbose logs: its name and the
+// fields that matter (e.g. "MOVE e2e4", "GO 598 s"). Tokens are not shown.
+void msg_describe(u8 type, const u8 *payload, size_t len, char *buf, size_t cap);
+
 #endif

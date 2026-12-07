@@ -2,6 +2,7 @@
 #include "timing.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -159,4 +160,84 @@ const char *error_str(u8 code)
 	case ERR_UPDATE_BAD_STATE:      return "boards out of sync";
 	}
 	return "unknown error";
+}
+
+// Square name for logs: file letter and 1-based rank on boards up to 26 wide.
+static void square(char *out, u8 x, u8 y)
+{
+	if (x < 26)
+		snprintf(out, 12, "%c%u", 'a' + x, (unsigned)y + 1);
+	else
+		snprintf(out, 12, "?%u,%u", (unsigned)x, (unsigned)y);
+}
+
+static void id_text(char *out, const u8 *id)
+{
+	size_t n = 0;
+	while (n < ID_MAX_LENGTH && id[n])
+		n++;
+	memcpy(out, id, n);
+	out[n] = '\0';
+}
+
+void msg_describe(u8 type, const u8 *p, size_t len, char *buf, size_t cap)
+{
+	const char *name = msg_name(type);
+	char a[12], b[12], id[ID_MAX_SIZE];
+	if (type >= MSG_COUNT || len < PAYLOAD_SIZE[type]) {
+		snprintf(buf, cap, "%s (%zu payload bytes)", name, len);
+		return;
+	}
+	switch (type) {
+	case MSG_ERROR:
+		snprintf(buf, cap, "%s 0x%02x (%s)", name, p[0], error_str(p[0]));
+		return;
+	case MSG_CONNECT: {
+		int token = 0;
+		for (int i = 0; i < TOKEN_SIZE; i++)
+			token |= p[ID_MAX_SIZE + i];
+		id_text(id, p);
+		snprintf(buf, cap, "%s id='%s' %s", name, id, token ? "with session token" : "new player");
+		return;
+	}
+	case MSG_START: {
+		const struct Start *s = (const void *)p;
+		id_text(id, s->id);
+		snprintf(buf, cap, "%s opponent='%s' colour=%s board=%ux%u pieces=%u", name, id,
+		         s->color == WHITE ? "white" : "black", s->cols, s->rows, s->count);
+		return;
+	}
+	case MSG_GO:
+		snprintf(buf, cap, "%s %u s left", name, be16_get(p));
+		return;
+	case MSG_MOVE:
+	case MSG_UPDATE:
+		square(a, p[0], p[1]);
+		square(b, p[2], p[3]);
+		snprintf(buf, cap, "%s %s%s piece=%u", name, a, b, p[4]);
+		return;
+	case MSG_END:
+		snprintf(buf, cap, "%s %s, %u points", name,
+		         (signed char)p[0] > 0 ? "won" : (signed char)p[0] < 0 ? "lost" : "tied", be16_get(p + 1));
+		return;
+	case MSG_DRAW:
+		snprintf(buf, cap, "%s for turn %u", name, be16_get(p));
+		return;
+	case MSG_STATE_RESUME: {
+		const struct StateResume *r = (const void *)p;
+		id_text(id, r->id);
+		snprintf(buf, cap, "%s opponent='%s' colour=%s clocks %u/%u s, %u moves", name, id,
+		         r->color == WHITE ? "white" : "black", be16_get(r->my_clock), be16_get(r->opp_clock),
+		         be16_get(r->moves));
+		return;
+	}
+	case MSG_OPPONENT_STATUS:
+		if (p[0] == OPP_AWAY)
+			snprintf(buf, cap, "%s away (grace %u s)", name, be16_get(p + 1));
+		else
+			snprintf(buf, cap, "%s reconnected", name);
+		return;
+	default: // KEEPALIVE, ACCEPT, DISCONNECT
+		snprintf(buf, cap, "%s", name);
+	}
 }
