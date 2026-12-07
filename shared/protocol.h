@@ -1,6 +1,6 @@
 /*
  * Application protocol definitions shared by client and server.
- * Transcribed from docs/protocol_blueprint.md.
+ * Transcribed from sprint_1_protocol.md.
  *
  * Header-only message structs use an empty struct, which is a GNU C
  * extension (sizeof == 0). Build with -std=gnu11, not -pedantic.
@@ -15,6 +15,7 @@ typedef signed char i8;
 
 #define ID_MAX_SIZE 16
 #define ID_MAX_LENGTH (ID_MAX_SIZE - 1)
+#define TOKEN_SIZE 8 // Session token issued in ACCEPT, presented again to rejoin
 
 enum Color { // Side, stored in the high bit of a placement's piece byte
 	WHITE,
@@ -46,6 +47,8 @@ enum {
 	MSG_END,
 	MSG_DISCONNECT,
 	MSG_DRAW,
+	MSG_STATE_RESUME,
+	MSG_OPPONENT_STATUS,
 	MSG_COUNT
 };
 
@@ -62,7 +65,8 @@ struct Error { // Error code, bidirectional
 };
 
 struct Connect { // Request connection, client -> server
-	u8 id[ID_MAX_SIZE]; // Player ID as NUL-terminated string
+	u8 id[ID_MAX_SIZE];   // Player ID as NUL-terminated string
+	u8 token[TOKEN_SIZE]; // All zero for a new player; the ACCEPT token to rejoin a held game
 };
 
 /*
@@ -81,8 +85,8 @@ static inline int player_id_valid(const u8 id[ID_MAX_SIZE])
 	return 0; // No NUL terminator
 }
 
-// Empty structure - message is header-only
 struct Accept { // Accept connection, server -> client
+	u8 token[TOKEN_SIZE]; // Random session token; send it in CONNECT to rejoin after a drop
 };
 
 struct Placement { // One piece in the starting layout
@@ -171,6 +175,29 @@ struct Draw { // Draw offer or acceptance, bidirectional
 };
 
 /*
+ * Sent instead of ACCEPT to a client that rejoins a held game. It is
+ * followed by the game's original START, then `moves` UPDATEs replaying
+ * every move so far, then GO if it is the receiver's turn.
+ */
+struct StateResume { // Resume a held game, server -> client
+	u8 id[ID_MAX_SIZE]; // Opponent ID as NUL-terminated string
+	u8 color;           // The receiver's colour
+	u8 my_clock[2];     // Receiver's remaining clock time in seconds, big-endian
+	u8 opp_clock[2];    // Opponent's remaining clock time in seconds, big-endian
+	u8 moves[2];        // Number of UPDATEs that follow START, big-endian
+};
+
+enum { // OpponentStatus.status values
+	OPP_RECONNECTED = 0,
+	OPP_AWAY        = 1
+};
+
+struct OpponentStatus { // Opponent dropped or came back, server -> client
+	u8 status;   // OPP_*
+	u8 grace[2]; // OPP_AWAY: seconds the server holds the game, big-endian
+};
+
+/*
  * Error.code values. The high nibble is the family, the low nibble the
  * code within it. 0x00-0x0F is reserved, so 0 is never a valid code.
  */
@@ -192,6 +219,8 @@ enum {
 	ERR_UNKNOWN_TYPE       = 0x14, // Header type byte >= MSG_COUNT (fatal: DISCONNECT follows)
 	ERR_DUPLICATE_PLAYER_ID = 0x15, // CONNECT carried the other player's ID
 	ERR_ZERO_TIME          = 0x16, // GO carried a remaining time of 0
+	ERR_BAD_SESSION_TOKEN  = 0x17, // CONNECT names an absent player but carries the wrong token
+	ERR_NO_SESSION         = 0x18, // CONNECT carries a token but no game is held for it
 
 	// Move family
 	ERR_MOVE_BOUNDS        = 0x20, // A coordinate is off the board
@@ -234,7 +263,9 @@ static const u8 PAYLOAD_SIZE[MSG_COUNT] = {
 	[MSG_UPDATE]     = sizeof(struct Update),
 	[MSG_END]        = sizeof(struct End),
 	[MSG_DISCONNECT] = sizeof(struct Disconnect),
-	[MSG_DRAW]       = sizeof(struct Draw)
+	[MSG_DRAW]       = sizeof(struct Draw),
+	[MSG_STATE_RESUME]    = sizeof(struct StateResume),
+	[MSG_OPPONENT_STATUS] = sizeof(struct OpponentStatus)
 };
 
 /*
@@ -259,7 +290,10 @@ static inline unsigned start_payload_size(u8 count)
 _Static_assert(sizeof(struct Header)     == 1, "Header must be 1 byte");
 _Static_assert(sizeof(struct Keepalive)  == 0, "Keepalive must be empty");
 _Static_assert(sizeof(struct Error)      == 1, "Error must be 1 byte");
-_Static_assert(sizeof(struct Connect)    == ID_MAX_SIZE, "Connect must be unpadded");
+_Static_assert(sizeof(struct Connect)    == ID_MAX_SIZE + TOKEN_SIZE, "Connect must be unpadded");
+_Static_assert(sizeof(struct Accept)     == TOKEN_SIZE, "Accept must be unpadded");
+_Static_assert(sizeof(struct StateResume) == ID_MAX_SIZE + 7, "StateResume must be unpadded");
+_Static_assert(sizeof(struct OpponentStatus) == 3, "OpponentStatus must be 3 bytes");
 _Static_assert(sizeof(struct Placement)  == 3, "Placement must be 3 bytes");
 _Static_assert(offsetof(struct Start, pieces) == START_PREFIX_SIZE, "Start prefix must be unpadded");
 _Static_assert(sizeof(struct Start) <= START_MAX_SIZE, "Start must fit the maximum payload");

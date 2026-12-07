@@ -1,11 +1,17 @@
 /*
  * Fairy Chess server.
  *
- * Implements the server FSM (docs/fsm_specification.md) with the threading
- * design in docs/concurrency_design.md: the main thread runs the match
+ * Implements the server FSM (sprint_1_fsm.md) with the threading
+ * design in sprint_2_concurrency.md: the main thread runs the match
  * lifecycle (WAIT_P1, WAIT_P2, INIT, FINISH, CLEANUP) and refuses extra
  * connections; one worker per client does all of that client's socket I/O
  * and plays TURN/CLASSIFY while it owns the game state.
+ *
+ * A client whose connection drops mid-game (EOF, TCP error, keepalive
+ * timeout) is TEMPORARILY_DISCONNECTED (SLOT_AWAY): the game is held for
+ * RECONNECT_GRACE_MS. The main thread reads the CONNECT of a returning
+ * client, checks its ID and session token, and hands the socket to the
+ * absent slot's worker, which replays the game (STATE_RESUME).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -19,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -28,7 +35,7 @@
 #include "net.h"
 #include "timing.h"
 
-/* ---- Shared state (concurrency_design.md, Shared State) ---- */
+/* ---- Shared state (sprint_2_concurrency.md, Shared State) ---- */
 
 enum { MAIN, CLIENT_1, CLIENT_2 }; // Ownership values
 
@@ -36,6 +43,7 @@ enum { // Client liveness
 	SLOT_EMPTY,
 	SLOT_CONNECTED,
 	SLOT_JOINED,
+	SLOT_AWAY,  // TEMPORARILY_DISCONNECTED: mid-game drop, held for RECONNECT_GRACE_MS
 	SLOT_DEAD
 };
 
@@ -45,12 +53,13 @@ enum { // Pending outgoing messages, sent in this order
 	PEND_GO         = 1 << 2,
 	PEND_DRAW       = 1 << 3,
 	PEND_END        = 1 << 4,
-	PEND_DISCONNECT = 1 << 5
+	PEND_DISCONNECT = 1 << 5,
+	PEND_RESUME     = 1 << 6, // Adopt rejoin_fd and replay the game (handled first)
+	PEND_STATUS     = 1 << 7  // Tell this client whether its opponent is away or back
 };
 
 struct Outbox {
 	struct Start start;
-	struct Update update;
 	struct End end;
 };
 
@@ -60,6 +69,9 @@ struct Slot {
 	_Atomic u8 liveness;
 	_Atomic u8 pending;
 	struct Outbox outbox;
+	u8 token[TOKEN_SIZE];          // Session token sent in ACCEPT; written before SLOT_JOINED
+	_Atomic long long away_since;  // When the slot became SLOT_AWAY
+	_Atomic int rejoin_fd;         // Socket of a returning client, for PEND_RESUME; -1 if none
 	pthread_t thread;    // Main thread only
 	int running;         // Main thread only: whether `thread` must be joined
 };
@@ -70,13 +82,21 @@ static _Atomic u8 owner;
 static struct Slot slots[2];
 static _Atomic uint32_t draw_state; // Turn << 2 | offer bit per slot
 static _Atomic u8 config_tie;
+static _Atomic u8 abandon_tie; // Both players were away when a grace period ran out
 static atomic_flag join_lock = ATOMIC_FLAG_INIT;
+
+// Every accepted move, in order. Append-only during a game: the owning
+// worker writes history[history_len] and then stores history_len (release),
+// so any worker can replay history[0..history_len) after an acquire load.
+#define HISTORY_MAX 65535 // Moves are counted in two bytes; the clocks end a game long before this
+static struct Update history[HISTORY_MAX];
+static _Atomic unsigned history_len;
 
 // Owned game state: accessed only by the thread whose value is in `owner`.
 static struct Game game;
-static u8 color_of[2];          // Each slot's colour
-static unsigned clock_left[2];  // Remaining seconds per slot
-static long long turn_start;    // When the ACTIVE slot's GO was sent
+static u8 color_of[2];          // Each slot's colour (written by main before the game)
+static _Atomic unsigned clock_left[2];  // Remaining seconds per slot; read by a resuming worker
+static _Atomic long long turn_start;    // When the ACTIVE slot's GO was sent
 static int winner;              // Slot index, or TIE
 
 static volatile sig_atomic_t exit_requested;
@@ -123,6 +143,32 @@ static uint32_t draw_turn(void)
 	return (uint32_t)(game.ply & 0xFFFF);
 }
 
+static u8 liveness(int i)
+{
+	return atomic_load_explicit(&slots[i].liveness, memory_order_acquire);
+}
+
+// Seconds slot `i` has left, counting the running turn if it is that slot's (at least 1).
+static unsigned time_left(int i)
+{
+	long long left = clock_left[i];
+	if (atomic_load_explicit(&owner, memory_order_acquire) == CLIENT_1 + i)
+		left -= (now_ms() - turn_start) / 1000;
+	return left < 1 ? 1 : (unsigned)left;
+}
+
+// Describe the last socket failure: errno is 0 after an orderly close (EOF).
+static void describe_errno(char *buf, size_t cap, const char *what)
+{
+	int e = errno;
+	if (e == 0) {
+		snprintf(buf, cap, "%s: connection closed by peer (EOF)", what);
+	} else {
+		const char *name = strerrorname_np(e);
+		snprintf(buf, cap, "%s: %s (%s)", what, strerror(e), name ? name : "?");
+	}
+}
+
 /* ---- Worker ---- */
 
 struct Worker {
@@ -131,10 +177,19 @@ struct Worker {
 	int sock;
 	int alive;           // Socket I/O still allowed
 	int in_game;         // Between sending START and END: DRAW and Configuration ERRORs count
-	int clock_running;   // This client's turn has started (GO sent)
+	int clock_running;   // This client's turn has started (GO sent, or due while away)
+	unsigned sent_moves; // History entries already sent to this client as UPDATE
 	long long last_rx, last_keepalive;
 	struct Reader rd;
 };
+
+// Whether the game must end tied regardless of who disconnected. Each flag is
+// set (release) before any slot it concerns is marked SLOT_DEAD.
+static int forced_tie(void)
+{
+	return atomic_load_explicit(&config_tie, memory_order_acquire)
+	       || atomic_load_explicit(&abandon_tie, memory_order_acquire);
+}
 
 // Record the result and hand ownership to MAIN. Caller must own the game state.
 static void end_game(struct Worker *w, int result)
@@ -144,20 +199,55 @@ static void end_game(struct Worker *w, int result)
 	atomic_store_explicit(&owner, MAIN, memory_order_release);
 }
 
-static void client_dead(struct Worker *w, const char *why)
+/*
+ * The client's connection is gone. A `resumable` loss (EOF, TCP error,
+ * timeout) during a game holds the game: SLOT_AWAY, and the opponent is
+ * told. Anything else (DISCONNECT, fatal error, not in a game) is SLOT_DEAD.
+ */
+static void client_lost(struct Worker *w, const char *why, int resumable)
 {
 	if (!w->alive)
 		return;
-	log_msg("%s: %s", slot_name(w->i), why);
 	close(w->sock);
 	w->alive = 0;
-	atomic_store_explicit(&slots[w->i].liveness, SLOT_DEAD, memory_order_release);
+	if (resumable && w->in_game) {
+		atomic_fetch_and_explicit(&draw_state, ~3u, memory_order_acq_rel); // Offers lapse
+		atomic_store_explicit(&slots[w->i].away_since, now_ms(), memory_order_relaxed);
+		atomic_store_explicit(&slots[w->i].liveness, SLOT_AWAY, memory_order_release);
+		log_msg("%s: %s", slot_name(w->i), why);
+		log_msg("%s is TEMPORARILY_DISCONNECTED: game state preserved in memory for %d s "
+		        "(%u moves played, %s to move, clocks %s %u s / %s %u s)",
+		        slot_name(w->i), RECONNECT_GRACE_MS / 1000,
+		        atomic_load_explicit(&history_len, memory_order_acquire),
+		        atomic_load_explicit(&owner, memory_order_acquire) == w->me ? slot_name(w->i) : slot_name(w->opp),
+		        slot_name(0), time_left(0), slot_name(1), time_left(1));
+		queue(w->opp, PEND_STATUS);
+	} else {
+		log_msg("%s: %s", slot_name(w->i), why);
+		atomic_store_explicit(&slots[w->i].liveness, SLOT_DEAD, memory_order_release);
+	}
+}
+
+static void client_dead(struct Worker *w, const char *why)
+{
+	client_lost(w, why, 0);
 }
 
 static void send_or_die(struct Worker *w, u8 type, const void *payload, size_t len)
 {
-	if (w->alive && send_msg(w->sock, type, payload, len) < 0)
-		client_dead(w, "send failed");
+	if (w->alive && send_msg(w->sock, type, payload, len) < 0) {
+		char why[128];
+		describe_errno(why, sizeof why, "send failed");
+		client_lost(w, why, 1);
+	}
+}
+
+// Send every move this client hasn't seen yet.
+static void send_history(struct Worker *w)
+{
+	unsigned len = atomic_load_explicit(&history_len, memory_order_acquire);
+	while (w->sent_moves < len)
+		send_or_die(w, MSG_UPDATE, &history[w->sent_moves++], sizeof(struct Update));
 }
 
 static void send_error(struct Worker *w, u8 code)
@@ -166,7 +256,7 @@ static void send_error(struct Worker *w, u8 code)
 	send_or_die(w, MSG_ERROR, &e, sizeof e);
 }
 
-// Fatal error: ERROR, then DISCONNECT, then close (protocol_blueprint.md, Fatal Errors).
+// Fatal error: ERROR, then DISCONNECT, then close (sprint_1_protocol.md, Fatal Errors).
 static void fatal_error(struct Worker *w, u8 code, const char *why)
 {
 	send_error(w, code);
@@ -182,6 +272,7 @@ static void send_go(struct Worker *w, unsigned seconds)
 }
 
 // New-turn GO from the outbox. The worker owns the game state here.
+// While the client is away the clock still starts; the GO is sent on resume.
 static void begin_turn(struct Worker *w)
 {
 	if (!owns(w->me))
@@ -196,18 +287,68 @@ static void begin_turn(struct Worker *w)
 	w->clock_running = 1;
 }
 
+// PEND_RESUME: adopt the returning client's socket and replay the game to it.
+static void resume(struct Worker *w)
+{
+	int fd = atomic_exchange_explicit(&slots[w->i].rejoin_fd, -1, memory_order_acq_rel);
+	if (fd < 0)
+		return;
+	w->sock = fd;
+	w->alive = 1;
+	w->in_game = 1;
+	w->last_rx = w->last_keepalive = now_ms();
+	reader_init(&w->rd);
+
+	unsigned len = atomic_load_explicit(&history_len, memory_order_acquire);
+	struct StateResume r = {0};
+	memcpy(r.id, slots[w->opp].id, ID_MAX_SIZE);
+	r.color = color_of[w->i];
+	be16_set(r.my_clock, time_left(w->i));
+	be16_set(r.opp_clock, time_left(w->opp));
+	be16_set(r.moves, len);
+	send_or_die(w, MSG_STATE_RESUME, &r, sizeof r);
+	struct Start *s = &slots[w->i].outbox.start;
+	send_or_die(w, MSG_START, s, start_payload_size(s->count));
+	w->sent_moves = 0;
+	send_history(w);
+	log_msg("%s reconnected: socket re-attached, sent STATE_RESUME (%u moves replayed, clocks %u s / %u s)",
+	        slot_name(w->i), len, time_left(w->i), time_left(w->opp));
+	if (owns(w->me) && w->clock_running)
+		send_go(w, time_left(w->i));
+	queue(w->opp, PEND_STATUS);
+}
+
+static void send_status(struct Worker *w)
+{
+	struct OpponentStatus st = {0};
+	u8 l = liveness(w->opp);
+	if (!w->in_game || l == SLOT_DEAD)
+		return; // END follows instead
+	if (l == SLOT_AWAY) {
+		long long left = RECONNECT_GRACE_MS
+		                 - (now_ms() - atomic_load_explicit(&slots[w->opp].away_since, memory_order_relaxed));
+		st.status = OPP_AWAY;
+		be16_set(st.grace, left < 0 ? 0 : (unsigned)(left / 1000));
+	} else {
+		st.status = OPP_RECONNECTED;
+	}
+	send_or_die(w, MSG_OPPONENT_STATUS, &st, sizeof st);
+}
+
 static void flush_outbox(struct Worker *w)
 {
 	u8 p = atomic_exchange_explicit(&slots[w->i].pending, 0, memory_order_acquire);
 	struct Outbox *o = &slots[w->i].outbox;
 
+	if (p & PEND_RESUME)
+		resume(w);
 	if ((p & PEND_START) && w->alive) {
 		send_or_die(w, MSG_START, &o->start, start_payload_size(o->start.count));
 		w->in_game = 1;
 	}
 	if (p & PEND_UPDATE)
-		send_or_die(w, MSG_UPDATE, &o->update, sizeof o->update);
-	if ((p & PEND_GO) && w->alive)
+		send_history(w);
+	if (p & PEND_GO)
 		begin_turn(w);
 	if (p & PEND_DRAW) {
 		// Forward the opponent's offer only if it still stands
@@ -218,6 +359,8 @@ static void flush_outbox(struct Worker *w)
 			send_or_die(w, MSG_DRAW, &d, sizeof d);
 		}
 	}
+	if ((p & PEND_STATUS) && w->alive)
+		send_status(w);
 	if (p & PEND_END) {
 		send_or_die(w, MSG_END, &o->end, sizeof o->end);
 		w->in_game = 0;
@@ -237,16 +380,16 @@ static void check_game_end(struct Worker *w)
 {
 	if (!owns(w->me))
 		return;
-	if (atomic_load_explicit(&config_tie, memory_order_acquire)) {
+	if (forced_tie()) {
 		end_game(w, TIE);
-	} else if (atomic_load_explicit(&slots[w->opp].liveness, memory_order_acquire) == SLOT_DEAD) {
+	} else if (liveness(w->opp) == SLOT_DEAD) { // Not SLOT_AWAY: that game is held
 		// The flag is set before the slot is marked dead, so re-reading it is enough
-		end_game(w, atomic_load_explicit(&config_tie, memory_order_acquire) ? TIE : w->i);
+		end_game(w, forced_tie() ? TIE : w->i);
 	} else if ((atomic_load_explicit(&draw_state, memory_order_acquire) & 3u) == 3u) {
 		log_msg("Draw agreed");
 		end_game(w, TIE);
-	} else if (!w->alive) {
-		end_game(w, atomic_load_explicit(&config_tie, memory_order_acquire) ? TIE : w->opp);
+	} else if (!w->alive && liveness(w->i) == SLOT_DEAD) {
+		end_game(w, forced_tie() ? TIE : w->opp);
 	} else if (w->clock_running && now_ms() - turn_start >= (long long)clock_left[w->i] * 1000) {
 		log_msg("%s ran out of time", slot_name(w->i));
 		end_game(w, w->opp);
@@ -270,7 +413,12 @@ static void handle_connect(struct Worker *w, const struct Msg *m)
 	int dup = atomic_load_explicit(&slots[w->opp].liveness, memory_order_acquire) == SLOT_JOINED
 	          && strcmp((const char *)slots[w->opp].id, (const char *)id) == 0;
 	if (!dup) {
+		// A token in this CONNECT is ignored: no game is in progress, so it joins as new
 		memcpy(slots[w->i].id, id, sizeof id);
+		if (getrandom(slots[w->i].token, TOKEN_SIZE, 0) != TOKEN_SIZE)
+			for (int k = 0; k < TOKEN_SIZE; k++)
+				slots[w->i].token[k] = (u8)rand();
+		slots[w->i].token[0] |= 1; // Never all zero, which would mean a new player
 		atomic_store_explicit(&slots[w->i].liveness, SLOT_JOINED, memory_order_release);
 	}
 	atomic_flag_clear_explicit(&join_lock, memory_order_release);
@@ -279,11 +427,13 @@ static void handle_connect(struct Worker *w, const struct Msg *m)
 		send_error(w, ERR_DUPLICATE_PLAYER_ID);
 		return;
 	}
-	send_or_die(w, MSG_ACCEPT, NULL, 0);
+	struct Accept a;
+	memcpy(a.token, slots[w->i].token, TOKEN_SIZE);
+	send_or_die(w, MSG_ACCEPT, &a, sizeof a);
 	log_msg("%s joined", (const char *)id);
 }
 
-// CLASSIFY (fsm_specification.md), run by the ACTIVE client's worker.
+// CLASSIFY (sprint_1_fsm.md), run by the ACTIVE client's worker.
 static void handle_move(struct Worker *w, const struct Msg *m)
 {
 	if (!w->in_game) {
@@ -317,10 +467,12 @@ static void handle_move(struct Worker *w, const struct Msg *m)
 	}
 
 	log_msg("%s plays %s", slot_name(w->i), text);
-	struct Update up;
-	memcpy(&up, &mv, sizeof up);
-	send_or_die(w, MSG_UPDATE, &up, sizeof up);
-	slots[w->opp].outbox.update = up;
+	unsigned len = atomic_load_explicit(&history_len, memory_order_relaxed); // Only the owner appends
+	memcpy(&history[len], &mv, sizeof history[len]);
+	atomic_store_explicit(&history_len, len + 1, memory_order_release);
+	send_history(w);
+	if (len + 1 >= HISTORY_MAX && r == MOVE_CONTINUE)
+		r = MOVE_DRAW; // Out of room to replay the game: unreachable with the default clock
 
 	if (r == MOVE_VICTORY || r == MOVE_DRAW) {
 		queue(w->opp, PEND_UPDATE);
@@ -333,6 +485,7 @@ static void handle_move(struct Worker *w, const struct Msg *m)
 	clock_left[w->i] -= charge < clock_left[w->i] ? charge : clock_left[w->i];
 	atomic_store_explicit(&draw_state, draw_turn() << 2, memory_order_release); // Offers lapse
 	w->clock_running = 0;
+	turn_start = now_ms(); // Reset again at GO; keeps time_left() honest in between
 	atomic_store_explicit(&owner, (u8)(CLIENT_1 + w->opp), memory_order_release);
 	queue(w->opp, PEND_UPDATE | PEND_GO);
 }
@@ -406,7 +559,9 @@ static void handle_message(struct Worker *w, const struct Msg *m)
 static void read_messages(struct Worker *w)
 {
 	if (reader_fill(&w->rd, w->sock) < 0) {
-		client_dead(w, "connection closed");
+		char why[128];
+		describe_errno(why, sizeof why, "connection lost");
+		client_lost(w, why, 1);
 		return;
 	}
 	struct Msg m;
@@ -460,9 +615,9 @@ static void *worker_main(void *arg)
 			w.last_keepalive = now;
 		}
 		if (now - w.last_rx >= KEEPALIVE_TIMEOUT_MS)
-			client_dead(&w, "keepalive timeout");
+			client_lost(&w, "keepalive timeout", 1);
 		else if (reader_expired(&w.rd, now))
-			client_dead(&w, "partial message timeout");
+			client_lost(&w, "partial message timeout", 1);
 	}
 	return NULL;
 }
@@ -474,6 +629,7 @@ static void start_worker(int i, int sock)
 	slots[i].sock = sock;
 	memset(slots[i].id, 0, sizeof slots[i].id);
 	atomic_store_explicit(&slots[i].pending, 0, memory_order_relaxed);
+	atomic_store_explicit(&slots[i].rejoin_fd, -1, memory_order_relaxed);
 	atomic_store_explicit(&slots[i].liveness, SLOT_CONNECTED, memory_order_release);
 
 	// Workers never receive SIGINT; only the main thread handles it
@@ -498,27 +654,52 @@ static void stop_worker(int i)
 		pthread_join(slots[i].thread, NULL);
 		slots[i].running = 0;
 	}
+	int fd = atomic_exchange_explicit(&slots[i].rejoin_fd, -1, memory_order_relaxed);
+	if (fd >= 0) // A rejoin that arrived as the game ended
+		close(fd);
 	slots[i].id[0] = 0;
 	atomic_store_explicit(&slots[i].pending, 0, memory_order_relaxed);
 	atomic_store_explicit(&slots[i].liveness, SLOT_EMPTY, memory_order_release);
 }
 
-static u8 liveness(int i)
-{
-	return atomic_load_explicit(&slots[i].liveness, memory_order_acquire);
-}
-
 // Refused Connections: no worker owns this socket, so the main thread writes it.
-static void refuse(int sock)
+static void reject(int sock, u8 code)
 {
-	struct Error e = {ERR_SERVER_FULL};
+	struct Error e = {code};
 	if (send_msg_nowait(sock, MSG_ERROR, &e, sizeof e) == 0)
 		send_msg_nowait(sock, MSG_DISCONNECT, NULL, 0);
 	close(sock);
+}
+
+static void refuse(int sock)
+{
+	reject(sock, ERR_SERVER_FULL);
 	log_msg("Refused a connection: server full");
 }
 
-// Accept one pending connection into an empty slot, or refuse it.
+// A connection that may be a returning player: the main thread reads its CONNECT.
+static struct {
+	int fd; // -1 if none
+	struct Reader rd;
+	long long deadline;
+} candidate = {.fd = -1};
+
+static int any_away(void)
+{
+	return liveness(0) == SLOT_AWAY || liveness(1) == SLOT_AWAY;
+}
+
+static void drop_candidate(u8 code, const char *why)
+{
+	if (candidate.fd < 0)
+		return;
+	reject(candidate.fd, code);
+	candidate.fd = -1;
+	log_msg("Rejected a rejoin attempt: %s", why);
+}
+
+// Accept one pending connection into an empty slot, hold it as a possible
+// returning player, or refuse it.
 static void accept_one(int listener)
 {
 	int sock = accept(listener, NULL, NULL);
@@ -530,7 +711,118 @@ static void accept_one(int listener)
 			return;
 		}
 	}
+	if (candidate.fd < 0 && any_away()) {
+		candidate.fd = sock;
+		reader_init(&candidate.rd);
+		candidate.deadline = now_ms() + MESSAGE_TIMEOUT_MS;
+		log_msg("New connection while a player is away: waiting for its CONNECT");
+		return;
+	}
 	refuse(sock);
+}
+
+// Match a returning player's CONNECT against the absent seats.
+static void try_rejoin(const struct Msg *m)
+{
+	struct Connect c;
+	memcpy(&c, m->payload, sizeof c);
+	if (!player_id_valid(c.id)) {
+		drop_candidate(ERR_BAD_PLAYER_ID, "invalid player ID");
+		return;
+	}
+	static const u8 zero[TOKEN_SIZE];
+	int seat = -1;
+	u8 code = 0;
+
+	while (atomic_flag_test_and_set_explicit(&join_lock, memory_order_acquire))
+		;
+	for (int i = 0; i < 2; i++)
+		if (liveness(i) == SLOT_AWAY && strcmp((const char *)slots[i].id, (const char *)c.id) == 0)
+			seat = i;
+	if (seat < 0) {
+		code = memcmp(c.token, zero, TOKEN_SIZE) ? ERR_NO_SESSION : ERR_SERVER_FULL;
+	} else if (memcmp(c.token, slots[seat].token, TOKEN_SIZE) != 0) {
+		code = ERR_BAD_SESSION_TOKEN; // Same alias, wrong token: not the player who left
+	} else {
+		u8 expect = SLOT_AWAY; // Loses to the grace timer if it expires at this moment
+		if (!atomic_compare_exchange_strong_explicit(&slots[seat].liveness, &expect, SLOT_JOINED,
+		                                             memory_order_acq_rel, memory_order_acquire))
+			code = ERR_NO_SESSION;
+	}
+	atomic_flag_clear_explicit(&join_lock, memory_order_release);
+
+	if (code) {
+		char why[96];
+		snprintf(why, sizeof why, "'%s': %s", (const char *)c.id, error_str(code));
+		drop_candidate(code, why);
+		return;
+	}
+	long long gone = now_ms() - atomic_load_explicit(&slots[seat].away_since, memory_order_relaxed);
+	log_msg("%s returned after %lld.%lld s with a valid session token", slot_name(seat), gone / 1000,
+	        gone % 1000 / 100);
+	atomic_store_explicit(&slots[seat].rejoin_fd, candidate.fd, memory_order_release);
+	candidate.fd = -1;
+	queue(seat, PEND_RESUME);
+}
+
+static void read_candidate(void)
+{
+	if (reader_fill(&candidate.rd, candidate.fd) < 0) {
+		close(candidate.fd);
+		candidate.fd = -1;
+		return;
+	}
+	struct Msg m;
+	for (;;) {
+		enum ReadStatus st = reader_next(&candidate.rd, &m);
+		if (st == READ_NONE)
+			return;
+		if (st == READ_BAD_TYPE) {
+			drop_candidate(ERR_UNKNOWN_TYPE, "unknown message type");
+			return;
+		}
+		if (st == READ_MSG && m.type == MSG_KEEPALIVE)
+			continue;
+		if (st == READ_MSG && m.type == MSG_CONNECT)
+			try_rejoin(&m);
+		else
+			drop_candidate(ERR_UNEXPECTED_MESSAGE, "expected CONNECT");
+		return;
+	}
+}
+
+// SLOT_AWAY -> SLOT_DEAD. Workers never write an away slot, and rejoins are
+// handled on this (main) thread too, so the CAS only guards the invariant.
+static void mark_dead(int i)
+{
+	u8 expect = SLOT_AWAY;
+	atomic_compare_exchange_strong_explicit(&slots[i].liveness, &expect, SLOT_DEAD,
+	                                        memory_order_acq_rel, memory_order_acquire);
+}
+
+/*
+ * Grace period over. If only this player is away, it forfeits through the
+ * normal SLOT_DEAD path. If its opponent is away too, nobody is left to
+ * win: the game ends tied (the flag is set before either slot is dead).
+ */
+static void expire_absent(void)
+{
+	for (int i = 0; i < 2; i++) {
+		if (liveness(i) != SLOT_AWAY
+		    || now_ms() - atomic_load_explicit(&slots[i].away_since, memory_order_relaxed) < RECONNECT_GRACE_MS)
+			continue;
+		if (liveness(1 - i) == SLOT_AWAY) {
+			atomic_store_explicit(&abandon_tie, 1, memory_order_release);
+			log_msg("%s did not reconnect within %d s and %s is also away: tie", slot_name(i),
+			        RECONNECT_GRACE_MS / 1000, slot_name(1 - i));
+			mark_dead(1 - i);
+		} else {
+			log_msg("%s did not reconnect within %d s: forfeit", slot_name(i), RECONNECT_GRACE_MS / 1000);
+		}
+		mark_dead(i);
+	}
+	if (candidate.fd >= 0 && now_ms() >= candidate.deadline)
+		drop_candidate(ERR_UNEXPECTED_MESSAGE, "no CONNECT in time");
 }
 
 static void note_exit_request(void)
@@ -541,11 +833,16 @@ static void note_exit_request(void)
 	}
 }
 
-static int wait_listener(int listener)
+// Wait up to POLL_MS for a new connection or a returning player's CONNECT.
+static void serve_listener(int listener)
 {
 	note_exit_request();
-	struct pollfd pfd = {listener, POLLIN, 0};
-	return poll(&pfd, 1, POLL_MS) > 0 && (pfd.revents & POLLIN);
+	struct pollfd pfd[2] = {{listener, POLLIN, 0}, {candidate.fd, POLLIN, 0}};
+	int n = poll(pfd, candidate.fd >= 0 ? 2 : 1, POLL_MS);
+	if (n > 0 && candidate.fd >= 0 && pfd[1].revents)
+		read_candidate();
+	if (n > 0 && (pfd[0].revents & POLLIN))
+		accept_one(listener);
 }
 
 // WAIT_P1 / WAIT_P2: admit connections until both slots have joined.
@@ -553,8 +850,7 @@ static void wait_for_players(int listener)
 {
 	log_msg("Waiting for players...");
 	for (;;) {
-		if (wait_listener(listener))
-			accept_one(listener);
+		serve_listener(listener);
 		for (int i = 0; i < 2; i++) {
 			if (liveness(i) == SLOT_DEAD) {
 				stop_worker(i);
@@ -574,8 +870,10 @@ static void init_game(void)
 	color_of[!active] = BLACK;
 	clock_left[0] = clock_left[1] = CLOCK_DEFAULT_SECONDS;
 	winner = TIE;
+	atomic_store_explicit(&history_len, 0, memory_order_relaxed);
 	atomic_store_explicit(&draw_state, 0, memory_order_relaxed);
 	atomic_store_explicit(&config_tie, 0, memory_order_relaxed);
+	atomic_store_explicit(&abandon_tie, 0, memory_order_relaxed);
 
 	for (int i = 0; i < 2; i++) {
 		struct Start *s = &slots[i].outbox.start;
@@ -586,6 +884,7 @@ static void init_game(void)
 	}
 	log_msg("Game started: %s (white) vs %s (black)", slot_name(active), slot_name(!active));
 
+	turn_start = now_ms();
 	// Ownership is handed over before GO is queued
 	atomic_store_explicit(&owner, (u8)(CLIENT_1 + active), memory_order_release);
 	queue(!active, PEND_START);
@@ -659,6 +958,8 @@ int main(int argc, char **argv)
 	sigaction(SIGINT, &sa, NULL);
 	srand((unsigned)time(NULL) ^ (unsigned)getpid());
 
+	for (int i = 0; i < 2; i++)
+		atomic_store_explicit(&slots[i].rejoin_fd, -1, memory_order_relaxed);
 	int listener = open_listener(args.port);
 	if (listener < 0)
 		return 1;
@@ -669,12 +970,14 @@ int main(int argc, char **argv)
 		wait_for_players(listener);
 		init_game();
 
-		// TURN / CLASSIFY run in the workers; keep refusing extra connections
+		// TURN / CLASSIFY run in the workers; refuse extra connections, admit
+		// returning players, and run out the grace period of absent ones
 		while (atomic_load_explicit(&owner, memory_order_acquire) != MAIN) {
-			if (wait_listener(listener))
-				accept_one(listener);
+			serve_listener(listener);
+			expire_absent();
 		}
 
+		drop_candidate(ERR_NO_SESSION, "the game is over");
 		finish_game();                   // FINISH
 		for (int i = 0; i < 2; i++)      // CLEANUP
 			stop_worker(i);

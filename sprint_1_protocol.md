@@ -40,6 +40,7 @@ typedef signed char i8;
 
 #define ID_MAX_SIZE 16
 #define ID_MAX_LENGTH (ID_MAX_SIZE - 1)
+#define TOKEN_SIZE 8 // Session token issued in ACCEPT, presented again to rejoin
 
 enum Color { // Side, stored in the high bit of a placement's piece byte
 	WHITE,
@@ -71,6 +72,8 @@ enum {
 	MSG_END,
 	MSG_DISCONNECT,
 	MSG_DRAW,
+	MSG_STATE_RESUME,    // Appended in Sprint 5: stateful reconnection
+	MSG_OPPONENT_STATUS,
 	MSG_COUNT
 };
 
@@ -87,7 +90,8 @@ struct Error { // Error code, bidirectional
 };
 
 struct Connect { // Request connection, client -> server
-	u8 id[ID_MAX_SIZE]; // Player ID as NUL-terminated string
+	u8 id[ID_MAX_SIZE];   // Player ID as NUL-terminated string
+	u8 token[TOKEN_SIZE]; // All zero for a new player; the ACCEPT token to rejoin a held game
 };
 
 /*
@@ -106,8 +110,8 @@ static inline int player_id_valid(const u8 id[ID_MAX_SIZE])
 	return 0; // No NUL terminator
 }
 
-// Empty structure - message is header-only
 struct Accept { // Accept connection, server -> client
+	u8 token[TOKEN_SIZE]; // Random session token; send it in CONNECT to rejoin after a drop
 };
 
 struct Placement { // One piece in the starting layout
@@ -195,6 +199,29 @@ struct Draw { // Draw offer or acceptance, bidirectional
 	u8 turn[2]; // Turn the offer is for, big-endian
 };
 
+/*
+ * Sent instead of ACCEPT to a client that rejoins a held game. It is
+ * followed by the game's original START, then `moves` UPDATEs replaying
+ * every move so far, then GO if it is the receiver's turn.
+ */
+struct StateResume { // Resume a held game, server -> client
+	u8 id[ID_MAX_SIZE]; // Opponent ID as NUL-terminated string
+	u8 color;           // The receiver's colour
+	u8 my_clock[2];     // Receiver's remaining clock time in seconds, big-endian
+	u8 opp_clock[2];    // Opponent's remaining clock time in seconds, big-endian
+	u8 moves[2];        // Number of UPDATEs that follow START, big-endian
+};
+
+enum { // OpponentStatus.status values
+	OPP_RECONNECTED = 0,
+	OPP_AWAY        = 1
+};
+
+struct OpponentStatus { // Opponent dropped or came back, server -> client
+	u8 status;   // OPP_*
+	u8 grace[2]; // OPP_AWAY: seconds the server holds the game, big-endian
+};
+
 // static, so each file including the header gets its own copy instead of a duplicate symbol
 static const u8 PAYLOAD_SIZE[MSG_COUNT] = {
 	[MSG_KEEPALIVE]  = sizeof(struct Keepalive),
@@ -207,7 +234,9 @@ static const u8 PAYLOAD_SIZE[MSG_COUNT] = {
 	[MSG_UPDATE]     = sizeof(struct Update),
 	[MSG_END]        = sizeof(struct End),
 	[MSG_DISCONNECT] = sizeof(struct Disconnect),
-	[MSG_DRAW]       = sizeof(struct Draw)
+	[MSG_DRAW]       = sizeof(struct Draw),
+	[MSG_STATE_RESUME]    = sizeof(struct StateResume),    // 23
+	[MSG_OPPONENT_STATUS] = sizeof(struct OpponentStatus)  // 3
 };
 
 /*
@@ -228,18 +257,34 @@ static inline int payload_extra(u8 type, const u8 *payload)
 #### Connection Message
 
 ```
-|MSG_CONNECT|'X'|'a'|'v'|'i'|'e'|'r'|0|0|0|0|0|0|0|0|0|0|
+|MSG_CONNECT|'X'|'a'|'v'|'i'|'e'|'r'|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|
 ```
 
-The connection message consists of a header with a type of `MSG_CONNECT`, followed by a 16-byte NUL-terminated string containing the player's ID "Xavier" (with a maximum length of fifteen non-NUL characters).
+The connection message consists of a header with a type of `MSG_CONNECT`, followed by a 16-byte NUL-terminated string containing the player's ID "Xavier" (with a maximum length of fifteen non-NUL characters), then an 8-byte session token. A new player sends an all-zero token; a player rejoining a held game sends the token from its `ACCEPT`.
 
 #### Acceptance Message
 
 ```
-|MSG_ACCEPT|
+|MSG_ACCEPT|0x9b|0x2e|0x41|0x07|0xd3|0x5c|0x88|0x1f|
 ```
 
-The acceptance message consists of a header with a type of `MSG_ACCEPT`.
+The acceptance message consists of a header with a type of `MSG_ACCEPT`, followed by an 8-byte random session token (never all zero). The client keeps it (in `~/.fairychess/`) so it can rejoin if its connection drops mid-game.
+
+#### State Resume Message
+
+```
+|MSG_STATE_RESUME|'B'|'o'|'b'|0|0|0|0|0|0|0|0|0|0|0|0|0|WHITE|0x02|0x4e|0x02|0x50|0x00|0x04|
+```
+
+A rejoining player whose opponent is "Bob", playing white, with 590 s left against Bob's 592 s, after 4 moves. The server then sends the original `START` and 4 `UPDATE`s, and a `GO` if it is that player's turn.
+
+#### Opponent Status Message
+
+```
+|MSG_OPPONENT_STATUS|OPP_AWAY|0x00|0x3c|
+```
+
+The opponent has dropped; the server holds the game for up to 60 more seconds. `|MSG_OPPONENT_STATUS|OPP_RECONNECTED|0|0|` announces that the opponent is back.
 
 #### Start Message
 
@@ -379,6 +424,7 @@ All timing values are in `shared/timing.h`, kept together so they can be tuned:
 | `KEEPALIVE_TIMEOUT_MS` | 60,000 (1 min) | A peer that has sent nothing for this long is considered dead |
 | `MESSAGE_TIMEOUT_MS` | 10,000 (10 s) | Once a message's first byte arrives, the rest must arrive within this time |
 | `POLL_MS` | 50 | Longest wait in `poll()` before a thread checks its other duties |
+| `RECONNECT_GRACE_MS` | 60,000 (1 min) | How long the server holds a game for a player whose connection dropped |
 
 The keepalive timeout also limits how long an unassigned connection can keep retrying `CONNECT` without sending anything.
 
@@ -386,6 +432,21 @@ The keepalive timeout also limits how long an unassigned connection can keep ret
 
 - **Player IDs:** an ID must be 1 to 15 printable ASCII characters (`0x20`–`0x7E`, space included) followed by a NUL; bytes after the NUL are ignored (`player_id_valid()`). The server replies to `CONNECT` with `ERROR` (`ERR_BAD_PLAYER_ID`) if the ID is empty, has no NUL terminator, or contains any other byte. It replies with `ERROR` (`ERR_DUPLICATE_PLAYER_ID`) if the ID matches the other player's. In both cases the connection stays open until its keepalive timeout, so the client can send `CONNECT` again with a different ID.
 - **Full server:** when both player slots are taken, the main thread accepts the extra connection, sends it `ERROR` (`ERR_SERVER_FULL`) and `DISCONNECT`, and closes the socket. Beyond three simultaneous connections, the server may drop further ones without sending anything.
+- **Session token:** `ACCEPT` carries a random 8-byte token. Outside a game, the token in `CONNECT` is ignored, so a stale token never stops a player from joining a new game.
+
+### Disconnects & Reconnection
+
+A client whose connection drops **during a game** without sending `DISCONNECT` (`EOF`, a TCP error such as `ECONNRESET`/`EPIPE`, a keepalive timeout, or an unfinished message) is *temporarily disconnected*. The client sends no `DISCONNECT` on Ctrl-C, a closed terminal (`SIGHUP`) or `SIGTERM`, so these count as drops too.
+
+1. **State preservation.** The server keeps the board, scores, move history, clocks and turn in memory for `RECONNECT_GRACE_MS`. It sends the opponent `OPPONENT_STATUS` (`OPP_AWAY`, seconds left). Pending draw offers lapse. The absent player's clock keeps running on its turn, and it loses on time if the clock runs out. The opponent can still finish its own move.
+2. **Re-connection handshake.** The player runs the client again with the same ID. The client sends `CONNECT` with the saved token. While a seat is held, the server keeps one extra connection open for up to `MESSAGE_TIMEOUT_MS` to read its `CONNECT`, instead of refusing it:
+	- The ID and token match the absent seat: the new socket takes over the seat.
+	- The ID matches but the token doesn't: `ERROR` (`ERR_BAD_SESSION_TOKEN`), `DISCONNECT`. A connected seat can never be taken.
+	- No absent seat has that ID: `ERROR` (`ERR_NO_SESSION`) if a token was sent, otherwise `ERR_SERVER_FULL`, then `DISCONNECT`.
+3. **Resumption.** The server sends the returning client `STATE_RESUME`, the original `START` and every accepted move as `UPDATE`. The client replays the moves with its own engine, so castling rights, en passant, turn number and material match exactly. Then it gets `GO` with its remaining time if it is its turn. The opponent receives `OPPONENT_STATUS` (`OPP_RECONNECTED`).
+4. **Expiry.** If the player doesn't return within the grace period, the game ends as a forfeit, as before. If its opponent is also away at that moment, the game ends tied. If the game ends for any reason while a player is away, that player's `END` is not delivered.
+
+Only an intentional `DISCONNECT` (the client's `quit` command, or a fatal error) during a game is an immediate forfeit.
 
 ### Error Codes
 
@@ -401,6 +462,8 @@ enum {
 	ERR_UNKNOWN_TYPE        = 0x14, // Header type byte >= MSG_COUNT (fatal)
 	ERR_DUPLICATE_PLAYER_ID = 0x15, // CONNECT carried the other player's ID
 	ERR_ZERO_TIME           = 0x16, // GO carried a remaining time of 0
+	ERR_BAD_SESSION_TOKEN   = 0x17, // CONNECT names an absent player but carries the wrong token
+	ERR_NO_SESSION          = 0x18, // CONNECT carries a token but no game is held for it
 
 	// Move family (0x2_)
 	ERR_MOVE_BOUNDS        = 0x20, // A coordinate is off the board
@@ -437,7 +500,7 @@ Three errors end the connection. The peer that detects one sends `ERROR` with th
 - **Configuration family** (client): the `START` layout is invalid. The server ends the game tied.
 - **`ERR_UPDATE_BAD_STATE`** (client): the client's engine rejected an `UPDATE`, so its board no longer matches the server's.
 
-Apart from the tie after a Configuration error, the server treats the disconnect like any other: during gameplay the other player wins, and while waiting for players the slot is cleared.
+Apart from the tie after a Configuration error, the server treats the disconnect like any other intentional `DISCONNECT`: during gameplay the other player wins, and while waiting for players the slot is cleared.
 
 ## 2.2 Application Message Types
 
@@ -445,8 +508,8 @@ Apart from the tie after a Configuration error, the server treats the disconnect
 |:----------:|:----------------:|:---------------------------------------------------------------------|
 | KEEPALIVE  |  bidirectional   | Peers send regular signals to confirm that the connection is live    |
 |   ERROR    |  bidirectional   | Peers send errors for invalid moves, IDs, layouts and updates, and for unexpected messages |
-|  CONNECT   | client -> server | Client requests to connect to server and peer in game under `id`     |
-|   ACCEPT   | server -> client | Server accepts client request to connect                             |
+|  CONNECT   | client -> server | Client requests to connect to server and peer in game under `id`, or to rejoin a held game with its session token |
+|   ACCEPT   | server -> client | Server accepts client request to connect, with a session token for rejoining |
 |   START    | server -> client | Server notifies both clients that gameplay is beginning, with the opponent's ID, the receiver's colour and the board layout |
 |     GO     | server -> client | Server notifies one client that their turn is beginning, with their remaining clock time |
 |    MOVE    | client -> server | Client submits requested move (squares and resulting piece type) to server |
@@ -454,5 +517,7 @@ Apart from the tie after a Configuration error, the server treats the disconnect
 |    END     | server -> client | Server notifies both clients that the game has concluded, whether each won, lost, or tied, and each one's material points |
 | DISCONNECT |  bidirectional   | Peers send intentional termination of connection                     |
 |    DRAW    |  bidirectional   | Client offers or accepts a draw for the current turn; server forwards an offer to the opponent |
+| STATE_RESUME | server -> client | Server re-attaches a returning player to its held game: opponent, colour, both clocks and move count, followed by the original START and every move as UPDATE |
+| OPPONENT_STATUS | server -> client | Server tells a player that its opponent is temporarily disconnected (with the grace time left) or has reconnected |
 
-Intentional and unintentional disconnects by a client result in a forfeit.
+An intentional disconnect (`DISCONNECT`) during a game is a forfeit. An unintentional one holds the game for `RECONNECT_GRACE_MS`, and becomes a forfeit only if the player doesn't return in time (see Disconnects & Reconnection).

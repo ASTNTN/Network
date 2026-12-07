@@ -67,8 +67,10 @@ int reader_fill(struct Reader *r, int fd)
 
 	if (n < 0)
 		return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
-	if (n == 0)
-		return -1; // EOF
+	if (n == 0) {
+		errno = 0; // EOF: lets the caller tell an orderly close from a socket error
+		return -1;
+	}
 	if (r->len == 0)
 		r->first_byte_ms = now_ms();
 	r->len += (size_t)n;
@@ -121,6 +123,7 @@ const char *msg_name(u8 type)
 		[MSG_ACCEPT] = "ACCEPT",       [MSG_START] = "START",   [MSG_GO] = "GO",
 		[MSG_MOVE] = "MOVE",           [MSG_UPDATE] = "UPDATE", [MSG_END] = "END",
 		[MSG_DISCONNECT] = "DISCONNECT", [MSG_DRAW] = "DRAW",
+		[MSG_STATE_RESUME] = "STATE_RESUME", [MSG_OPPONENT_STATUS] = "OPPONENT_STATUS",
 	};
 	return type < MSG_COUNT ? names[type] : "unknown";
 }
@@ -135,6 +138,8 @@ const char *error_str(u8 code)
 	case ERR_UNKNOWN_TYPE:          return "unknown message type";
 	case ERR_DUPLICATE_PLAYER_ID:   return "that player ID is already taken";
 	case ERR_ZERO_TIME:             return "received a turn with no time left";
+	case ERR_BAD_SESSION_TOKEN:     return "wrong session token for that player ID";
+	case ERR_NO_SESSION:            return "no game is being held for that session";
 	case ERR_MOVE_BOUNDS:           return "square is off the board";
 	case ERR_MOVE_NOT_OWN:          return "no piece of yours on that square";
 	case ERR_MOVE_PATTERN:          return "that piece cannot move there";

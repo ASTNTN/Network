@@ -11,6 +11,10 @@
 // A peer that has sent nothing for this long is considered dead.
 #define KEEPALIVE_TIMEOUT_MS  60000
 
+// How long the server holds a game for a player whose connection dropped
+// mid-game (TEMPORARILY_DISCONNECTED) before counting it as a forfeit.
+#define RECONNECT_GRACE_MS    60000
+
 // Once a message's first byte arrives, the rest must arrive within this
 // time, or the connection is considered dead.
 #define MESSAGE_TIMEOUT_MS    10000

@@ -4,20 +4,20 @@
 
 ### Error Handling
 
-Every `ERROR` carries a code from the families defined in `protocol_blueprint.md` (Error Codes). "Other message" transitions send `ERR_UNEXPECTED_MESSAGE`, a `MOVE` from the inactive player gets `ERR_NOT_YOUR_TURN`, and an invalid move gets the matching Move-family code (`ERR_MOVE_*`).
+Every `ERROR` carries a code from the families defined in `sprint_1_protocol.md` (Error Codes). "Other message" transitions send `ERR_UNEXPECTED_MESSAGE`, a `MOVE` from the inactive player gets `ERR_NOT_YOUR_TURN`, and an invalid move gets the matching Move-family code (`ERR_MOVE_*`).
 
 `DRAW` may be sent at any time, so it is never an "other message": states that don't act on it ignore it.
 
 A peer must never respond to an `ERROR` with an `ERROR`. A received `ERROR` is reported to the user (client) or ignored (server), and never triggers an "other message" response. This prevents two peers from exchanging `ERROR` messages indefinitely. The one exception on the server is a Configuration-family `ERROR` during `TURN`, which ties the game.
 
-Some errors are fatal (see `protocol_blueprint.md`, Fatal Errors). The peer that detects one sends `ERROR`, then `DISCONNECT`, and closes the connection:
+Some errors are fatal (see `sprint_1_protocol.md`, Fatal Errors). The peer that detects one sends `ERROR`, then `DISCONNECT`, and closes the connection:
 - `ERR_UNKNOWN_TYPE`, by either side, in any state
 - a Configuration-family code, by a client that receives an invalid `START`
 - `ERR_UPDATE_BAD_STATE`, by a client whose engine rejects an `UPDATE`
 
 ### Server-Side
 
-The server FSM describes the server's behavior as a whole. `concurrency_design.md` describes which thread performs each step. In particular, each client's worker thread sends all messages to its client, including keepalives, and detects that client's disconnects and timeouts.
+The server FSM describes the server's behavior as a whole. `sprint_2_concurrency.md` describes which thread performs each step. In particular, each client's worker thread sends all messages to its client, including keepalives, and detects that client's disconnects and timeouts.
 
 A connection that has been accepted but hasn't yet joined with a valid `CONNECT` is *unassigned*. It has its own keepalive timer, which any message from it resets.
 
@@ -25,10 +25,12 @@ A connection that has been accepted but hasn't yet joined with a valid `CONNECT`
 
 The server ignores Ctrl-C (`SIGINT`) except to set `EXIT`, which takes effect only at `CLEANUP`, after the current game completes.
 
+During a game, a client whose connection drops without `DISCONNECT` is *away* (`TEMPORARILY_DISCONNECTED`). The server stays in `TURN` and holds the game for `RECONNECT_GRACE_MS` (one minute), waiting for the player to rejoin (see `sprint_1_protocol.md`, Disconnects & Reconnection).
+
 <details><summary>Text</summary>
 
 In every state:
-- on a new connection while both player slots are taken:
+- on a new connection while both player slots are taken and neither player is away:
 	- send `ERROR` (`ERR_SERVER_FULL`) and `DISCONNECT` to it, and close it
 	- beyond three simultaneous connections, the server may instead drop it without a message
 - on a message with an unknown type from any connection `U`:
@@ -118,12 +120,37 @@ In every state:
 	- ignore
 - on other message:
 	- send `ERROR` (`ERR_UNEXPECTED_MESSAGE`)
-- on `DISCONNECT` from `C1` or `C2` as `D` OR
+- on `DISCONNECT` from `C1` or `C2` as `D`:
+	- classify opponent of `D` as winner
+	- clear `D`
+	- go to `FINISH`
 - on keepalive timeout from `C1` or `C2` as `D` OR
 - on `EOF` from `C1` or `C2` as `D` OR
 - on TCP error from `C1` or `C2` as `D`:
-	- classify opponent of `D` as winner
-	- clear `D`
+	- mark `D` away (`TEMPORARILY_DISCONNECTED`) and start its grace timer
+	- keep the board, scores, move history, clocks and `ACTIVE` (`D`'s clock keeps running if it is `ACTIVE`)
+	- drop any draw offers
+	- send `OPPONENT_STATUS` (`OPP_AWAY`, grace seconds left) to the opponent of `D`
+	- go to `TURN`
+- on a new connection while a player is away:
+	- hold it (at most one at a time) and wait up to `MESSAGE_TIMEOUT_MS` for its `CONNECT`
+- on `CONNECT` from the held connection with the away player's ID and session token:
+	- attach the connection to that player's seat and mark it present
+	- send `STATE_RESUME` (opponent ID, colour, both clocks, move count), the original `START`, and every accepted move as `UPDATE`
+	- if that player is `ACTIVE`, send `GO` with its remaining time
+	- send `OPPONENT_STATUS` (`OPP_RECONNECTED`) to its opponent
+	- go to `TURN`
+- on `CONNECT` from the held connection with the away player's ID and a wrong token:
+	- send `ERROR` (`ERR_BAD_SESSION_TOKEN`) and `DISCONNECT`, and close it
+- on `CONNECT` from the held connection with any other ID, on any other message, or on no `CONNECT` in time:
+	- send `ERROR` (`ERR_NO_SESSION` if it carried a token, otherwise `ERR_SERVER_FULL`; `ERR_UNEXPECTED_MESSAGE` for another message) and `DISCONNECT`, and close it
+- on an away player's grace timer expiring, while its opponent is connected:
+	- classify the opponent of the away player as winner
+	- clear the away player
+	- go to `FINISH`
+- on an away player's grace timer expiring, while its opponent is also away:
+	- classify game as tied
+	- clear both players
 	- go to `FINISH`
 
 `CLASSIFY`:
@@ -181,7 +208,7 @@ stateDiagram-v2
 	state "Finish Match" as FINISH
 	state "Cleanup" as CLEANUP
 
-	%% Every state also: extra connection when full -> send ERROR (ERR_SERVER_FULL), DISCONNECT, close;
+	%% Every state also: extra connection when full and nobody away -> send ERROR (ERR_SERVER_FULL), DISCONNECT, close;
 	%% unknown type from U -> send ERROR (ERR_UNKNOWN_TYPE), DISCONNECT, close, then handle as a disconnect from U
 
 	%% WAIT_P1
@@ -216,7 +243,13 @@ stateDiagram-v2
 	TURN --> FINISH : Configuration-family ERROR -> classify game as tied
 	TURN --> TURN : Other ERROR -> ignore
 	TURN --> TURN : Other message -> send ERROR (ERR_UNEXPECTED_MESSAGE)
-	TURN --> FINISH : DISCONNECT / timeout / EOF / TCP error from C1 or C2 as D -> classify opponent of D as winner, clear D
+	TURN --> FINISH : DISCONNECT from C1 or C2 as D -> classify opponent of D as winner, clear D
+	TURN --> TURN : timeout / EOF / TCP error from D -> mark D away, hold state, start grace timer, send OPPONENT_STATUS (away) to opponent
+	TURN --> TURN : new connection while D away -> hold it, wait for CONNECT
+	TURN --> TURN : CONNECT with D's ID and token -> re-attach socket, send STATE_RESUME, START, all UPDATEs, GO if ACTIVE; OPPONENT_STATUS (back) to opponent
+	TURN --> TURN : CONNECT with D's ID, wrong token / other ID -> send ERROR (ERR_BAD_SESSION_TOKEN / ERR_NO_SESSION / ERR_SERVER_FULL), DISCONNECT, close
+	TURN --> FINISH : D's grace timer expires, opponent connected -> classify opponent of D as winner, clear D
+	TURN --> FINISH : D's grace timer expires, opponent also away -> classify game as tied, clear both
 
 	%% CLASSIFY
 	CLASSIFY --> FINISH : Victory -> send UPDATE, classify ACTIVE as winner
@@ -241,22 +274,33 @@ In every state but `ENTER` and `FINISH`:
 - on a message with an unknown type:
 	- send `ERROR` (`ERR_UNKNOWN_TYPE`) and `DISCONNECT` to server
 	- exit
-- on user `quit` or Ctrl-C (`SIGINT`):
+- on user `quit`:
 	- send `DISCONNECT` to server (a forfeit during a game)
+	- forget the session token
 	- exit
+- on Ctrl-C (`SIGINT`), a closed terminal (`SIGHUP`) or `SIGTERM`:
+	- in `PAIR` or `WAIT`: as `quit`
+	- in `RESUME` or `TURN`: close the connection without `DISCONNECT`, keep the session token, tell the user how to rejoin, and exit (the server holds the game)
 
 `ENTER`:
 - resolve the server's hostname; on failure, print the DNS error message and exit with status 1
 - connect to the server; on failure, print an error message and exit with status 1
-- send `CONNECT` to server
+- load the session token saved for this player ID, if any
+- send `CONNECT` to server (with the token, or all zero)
 - go to `PAIR`
 
 `PAIR`:
 - on tick:
 	- send `KEEPALIVE` to server
 - on `ACCEPT`:
+	- save its session token
 	- initialize game state
 	- go to `WAIT`
+- on `STATE_RESUME`:
+	- record the opponent, own colour, clocks and number of moves to replay
+	- go to `RESUME`
+- on `ERROR` (`ERR_BAD_SESSION_TOKEN` or `ERR_NO_SESSION`) from server:
+	- warn user and forget the session token (the server's `DISCONNECT` follows)
 - on `ERROR` (`ERR_BAD_PLAYER_ID` or `ERR_DUPLICATE_PLAYER_ID`) from server:
 	- warn user and ask for another ID
 	- send `CONNECT` to server with the new ID
@@ -274,6 +318,19 @@ In every state but `ENTER` and `FINISH`:
 - on `EOF` from server OR
 - on TCP error from server:
 	- exit
+
+`RESUME`:
+- on tick:
+	- send `KEEPALIVE` to server
+- on `START` from server:
+	- set up game state from the layout (an invalid layout is handled as in `WAIT`)
+	- if no moves are to be replayed: show the board and clocks, go to `TURN`
+- on `UPDATE` from server:
+	- apply it silently; if the local engine rejects it, send `ERROR` (`ERR_UPDATE_BAD_STATE`) and `DISCONNECT`, and exit
+	- after the last move to replay: show the board and clocks, go to `TURN`
+- on `END` from server:
+	- go to `FINISH`
+- otherwise as `TURN`
 
 `WAIT`:
 - on tick:
@@ -330,21 +387,27 @@ In every state but `ENTER` and `FINISH`:
 	- send `ERROR` to server (`ERR_UPDATE_BAD_STATE`)
 	- send `DISCONNECT` to server
 	- exit
+- on `OPPONENT_STATUS` from server:
+	- tell the user the opponent is temporarily disconnected (with the grace time left) or has reconnected
+	- go to `TURN`
 - on `END`:
 	- go to `FINISH`
 - on `KEEPALIVE` from server:
 	- reset keepalive timer
 - on other message:
 	- send `ERROR` to server (`ERR_UNEXPECTED_MESSAGE`)
-- on `DISCONNECT` from server OR
+- on `DISCONNECT` from server:
+	- exit
 - on keepalive timeout from server OR
 - on `EOF` from server OR
 - on TCP error from server:
+	- tell the user to run the client again to resume (the session token is kept)
 	- exit
 
 `FINISH`:
 - display result from `END` (won, lost, or tied) and the score summary (its material points)
 - send `DISCONNECT` to server if set
+- forget the session token
 - exit
 
 </details>
@@ -358,19 +421,24 @@ stateDiagram-v2
 	state "Enter / Connect" as ENTER
 	state "Pairing" as PAIR
 	state "Waiting for Match" as WAIT
+	state "Resuming Match" as RESUME
 	state "Process Turns" as TURN
 	state "Finish Match" as FINISH
 
 	%% PAIR, WAIT and TURN also: unknown type -> send ERROR (ERR_UNKNOWN_TYPE), DISCONNECT, exit
-	%% PAIR, WAIT and TURN also: quit / Ctrl-C -> send DISCONNECT, exit (forfeit during a game)
+	%% PAIR, WAIT, RESUME and TURN also: quit -> send DISCONNECT, forget token, exit (forfeit during a game)
+	%% PAIR and WAIT also: Ctrl-C / SIGHUP -> as quit
+	%% RESUME and TURN also: Ctrl-C / SIGHUP -> close without DISCONNECT, keep token, exit (server holds the game)
 
 	%% ENTER
-	ENTER --> PAIR : Resolve hostname, connect, send CONNECT
+	ENTER --> PAIR : Resolve hostname, connect, load saved token, send CONNECT (ID, token)
 	ENTER --> [*] : DNS or connection failure -> print error, exit (status 1)
 
 	%% PAIR
 	PAIR --> PAIR : tick -> send KEEPALIVE
-	PAIR --> WAIT : ACCEPT -> initialize game state
+	PAIR --> WAIT : ACCEPT -> save session token, initialize game state
+	PAIR --> RESUME : STATE_RESUME -> record opponent, colour, clocks, move count
+	PAIR --> PAIR : ERROR (ERR_BAD_SESSION_TOKEN / ERR_NO_SESSION) -> warn user, forget token
 	PAIR --> PAIR : ERROR (ERR_BAD_PLAYER_ID / ERR_DUPLICATE_PLAYER_ID) -> ask for another ID, send CONNECT
 	PAIR --> PAIR : KEEPALIVE -> reset keepalive timer
 	PAIR --> PAIR : Other ERROR -> warn user
@@ -389,7 +457,15 @@ stateDiagram-v2
 	WAIT --> WAIT : Other message -> send ERROR (ERR_UNEXPECTED_MESSAGE)
 	WAIT --> [*] : DISCONNECT / keepalive timeout / EOF / TCP error -> exit
 
+	%% RESUME
+	RESUME --> RESUME : START -> set up layout
+	RESUME --> RESUME : UPDATE (not the last) -> replay silently
+	RESUME --> TURN : last UPDATE (or START with no moves) -> show board and clocks
+	RESUME --> [*] : UPDATE (rejected) -> send ERROR (ERR_UPDATE_BAD_STATE), send DISCONNECT, exit
+	RESUME --> FINISH : END
+
 	%% TURN
+	TURN --> TURN : OPPONENT_STATUS -> tell user opponent is away / back
 	TURN --> TURN : tick -> send KEEPALIVE
 	TURN --> TURN : GO (time > 0) -> show remaining time, prompt user, send MOVE
 	TURN --> TURN : GO (time 0) -> send ERROR (ERR_ZERO_TIME)
@@ -402,16 +478,21 @@ stateDiagram-v2
 	TURN --> TURN : KEEPALIVE -> reset keepalive timer
 	TURN --> FINISH : END
 	TURN --> TURN : Other message -> send ERROR (ERR_UNEXPECTED_MESSAGE)
-	TURN --> [*] : DISCONNECT / keepalive timeout / EOF / TCP error -> exit
+	TURN --> [*] : DISCONNECT -> exit
+	TURN --> [*] : keepalive timeout / EOF / TCP error -> tell user to rerun to resume, keep token, exit
 
 	%% FINISH
-	FINISH --> [*] : Display result (won / lost / tied) and points, send DISCONNECT if set, exit
+	FINISH --> [*] : Display result (won / lost / tied) and points, send DISCONNECT if set, forget token, exit
 ```
 
 ### Disconnects
 
 C exposes TCP exceptions through negative returns plus `errno`.
 
-Graceful disconnects (`DISCONNECT` messages) and abrupt terminations (timeouts, EOF, and exceptions) are handled by the same disconnect logic in the FSM. Client-side disconnects from the server are treated as program failures, while server-side disconnects from a client are either treated as recoverable (while waiting for connections) or forfeits (during gameplay).
+Graceful disconnects (`DISCONNECT` messages) and abrupt terminations (timeouts, `EOF`, and TCP errors such as `ECONNRESET` and `EPIPE`, the C counterparts of Python's `ConnectionResetError` and `BrokenPipeError`) are handled differently during a game. The server process ignores `SIGPIPE`, so a write to a dead socket returns `EPIPE` instead of killing the server.
+
+- While waiting for players, any disconnect clears the slot.
+- During a game, a graceful disconnect is a forfeit. An abrupt one marks the player away and holds the game for `RECONNECT_GRACE_MS`. The player resumes by running the client again with the same ID, and forfeits only if it doesn't return in time.
+- On the client, losing the server mid-game keeps the session token so the user can rejoin. Otherwise it is treated as a program failure.
 
 To handle exceptions and disconnects through `recv`, the read-loop must handle negative and zero lengths as connection terminations.

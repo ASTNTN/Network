@@ -480,8 +480,13 @@ static void test_error_codes(void)
 
 static void test_messages(void)
 {
-	// Existing type numbers are unchanged; DRAW is appended
-	CHECK(MSG_DISCONNECT == 9 && MSG_DRAW == 10 && MSG_COUNT == 11);
+	// Existing type numbers are unchanged; DRAW, then the reconnection messages, are appended
+	CHECK(MSG_DISCONNECT == 9 && MSG_DRAW == 10);
+	CHECK(MSG_STATE_RESUME == 11 && MSG_OPPONENT_STATUS == 12 && MSG_COUNT == 13);
+	CHECK(PAYLOAD_SIZE[MSG_CONNECT] == ID_MAX_SIZE + TOKEN_SIZE);
+	CHECK(PAYLOAD_SIZE[MSG_ACCEPT] == TOKEN_SIZE);
+	CHECK(PAYLOAD_SIZE[MSG_STATE_RESUME] == 23 && PAYLOAD_SIZE[MSG_OPPONENT_STATUS] == 3);
+	CHECK(offsetof(struct StateResume, moves) == 21);
 	CHECK(PAYLOAD_SIZE[MSG_DRAW] == 2);
 	CHECK(PAYLOAD_SIZE[MSG_GO] == 2);
 

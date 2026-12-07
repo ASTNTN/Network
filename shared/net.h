@@ -1,7 +1,7 @@
 /*
  * Message framing and socket helpers shared by client and server.
  *
- * Reading follows the framing rule in docs/protocol_blueprint.md: the
+ * Reading follows the framing rule in sprint_1_protocol.md: the
  * header byte gives the message type, PAYLOAD_SIZE[] the fixed payload,
  * and payload_extra() the bytes that follow START's prefix.
  */
@@ -46,7 +46,8 @@ enum ReadStatus {
 void reader_init(struct Reader *r);
 
 // Read whatever the socket has without blocking. Returns the number of
-// bytes read (0 if none were waiting), or -1 on EOF or a socket error.
+// bytes read (0 if none were waiting), or -1 on EOF (errno set to 0) or
+// a socket error (errno set, e.g. ECONNRESET).
 int reader_fill(struct Reader *r, int fd);
 
 // Take the next complete message from the buffer.

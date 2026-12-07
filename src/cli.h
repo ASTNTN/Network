@@ -1,5 +1,5 @@
 /*
- * Command-line parsing shared by client and server (SOW.md §1.3).
+ * Command-line parsing shared by client and server (sprint_0_sow.md §1.3).
  */
 #ifndef CLI_H
 #define CLI_H

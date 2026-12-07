@@ -58,7 +58,7 @@ Both programs are C binaries built with `make`.
 - **DNS failure:** The client resolves the hostname with `getaddrinfo()`. If that fails, including when the DNS server is unreachable, it prints a clear message with the `gai_strerror()` text, advises checking the router's DNS configuration (`ip dns server` / `ip host`) and the spelling of the name, and exits with status 1. It never crashes.
 - **Display:** The client draws the board from its own side after every move, and shows its status ("Waiting for Player 2...", "Your turn", "Opponent's turn"), the remaining time from each `GO`, both players' material points, draw offers, and errors. At the end it shows the result and the score summary.
 - **Commands:** At the prompt the user types a move (`e2e4`, `e7e8q` to promote, `e1g1` to castle), `draw` to offer or accept a draw, or `quit` to leave the game (a forfeit).
-- **Interrupts:** The server ignores Ctrl-C (`SIGINT`) until the current game completes, then exits at `CLEANUP`. If the server is stopped any other way, its clients find out through the keepalive timeout. Ctrl-C in the client is the same as `quit`.
+- **Interrupts:** The server ignores Ctrl-C (`SIGINT`) until the current game completes, then exits at `CLEANUP`. If the server is stopped any other way, its clients find out through the keepalive timeout. Ctrl-C in the client is the same as `quit` outside a game. During a game, Ctrl-C (or a closed terminal) drops the connection without forfeiting: the server holds the game for 60 seconds, and running the client again with the same player ID resumes it (Sprint 5).
 
 ---
 
@@ -80,7 +80,7 @@ Both programs are C binaries built with `make`.
 
 Each device keeps its own copy of the game state locally. Only changes to the state are sent, and the server verifies every change.
 
-See `protocol_blueprint.md` for the full C definitions.
+See `sprint_1_protocol.md` for the full C definitions.
 
 ### 2.2 Message Schema Definitions
 
@@ -100,7 +100,7 @@ See `protocol_blueprint.md` for the full C definitions.
 | 9 | `DISCONNECT` | bidirectional    | *(none)*                                        | Intentional termination of the connection |
 | 10 | `DRAW`      | bidirectional    | `u8 turn[2]` (turn number, most significant byte first) | Client offers or accepts a draw for that turn; server forwards an offer to the opponent |
 
-Intentional and unintentional disconnects by a client during a game count as a forfeit.
+An intentional disconnect (`quit`) by a client during a game counts as a forfeit. An unintentional one (closed terminal, Ctrl-C, network loss) holds the game for 60 seconds so the player can reconnect and resume; it becomes a forfeit only if the player doesn't return in time (Sprint 5: `STATE_RESUME`, `OPPONENT_STATUS`).
 
 #### Example Binary Messages:
 
@@ -184,7 +184,7 @@ Codes are grouped into families by their high nibble. `0x00`–`0x0F` is reserve
 
 ### 2.3 Game State Machine (FSM) Design (Sprint 1 Deliverable)
 
-See `fsm_specification.md` for the full transition rules and state diagrams.
+See `sprint_1_fsm.md` for the full transition rules and state diagrams.
 
 - **Server State Flow:** `WAIT_P1` -> `WAIT_P2` -> `INIT` -> `TURN` <-> `CLASSIFY` -> `FINISH` -> `CLEANUP` -> (`WAIT_P1` or exit)
   - `WAIT_P1`: On `CONNECT` with a valid ID, assign the client as `C1`, reply `ACCEPT`, and go to `WAIT_P2`. An ID that is empty, has no NUL terminator, or contains anything but printable ASCII gets `ERROR` (`ERR_BAD_PLAYER_ID`), and the connection stays open so the client can try again until its keepalive timeout. Ignore `KEEPALIVE`, since no client is assigned yet.
@@ -213,7 +213,7 @@ See `fsm_specification.md` for the full transition rules and state diagrams.
 
 ## 3. Game Behavior & Server Concurrency Architecture (Sprint 2 Deliverable)
 
-See `concurrency_design.md` for full details.
+See `sprint_2_concurrency.md` for full details.
 
 ### 3.1 Server Concurrency Strategy
 
@@ -280,23 +280,30 @@ sequenceDiagram
 
 ## 5. CML Multi-Subnet Topology & Wireshark Deployment Plan (Sprint 4 & 5 Deliverable)
 
-> For now you can use the topology below. We may update this when we get to defining subnets.
-
 ### 5.1 Subnet & Router Design
 
-- **Subnet A (Client 1):** `192.168.10.0/24` (Interface `Gi0/1` on Router R1)
-- **Subnet B (Client 2):** `192.168.11.0/24` (Interface `Gi0/2` on Router R1)
-- **Subnet C (Game Server):** `192.168.20.0/24` (Interface `Gi0/1` on Router R2)
-- **Router Backbone:** `10.0.0.0/30` (Interface `Gi0/0` on R1 <-> `Gi0/0` on R2)
+A single router, R1 (`AS-R1`, Cisco IOSv), connects three subnets. It routes natively between its directly connected interfaces, so no backbone link or routing protocol is needed.
+
+| Subnet | Purpose | Network | R1 interface (gateway) | Node |
+|:--|:--|:--|:--|:--|
+| A | Client 1 | `192.168.10.0/24` | `Gi0/1` — `192.168.10.1` | `AS-Client1` (DHCP) |
+| B | Client 2 | `192.168.11.0/24` | `Gi0/2` — `192.168.11.1` | `AS-Client2` (DHCP) |
+| C | Game Server | `192.168.20.0/24` | `Gi0/3` — `192.168.20.1` | `AS-Server` (static `192.168.20.100`) |
+
+**Packet flow:** Client 1 (`192.168.10.x`) sends to its default gateway, R1 `Gi0/1` (`192.168.10.1`). R1 forwards the packet out `Gi0/3` (`192.168.20.1`) to the Game Server (`192.168.20.100`). Replies follow the same path in reverse. Client 2 takes the same path through `Gi0/2`.
 
 ### 5.2 DHCP Pools & DNS Configuration Plan
 
-- **Router R1 DHCP Pool 1 (`CLIENT1_POOL`):** Leases `192.168.10.10` - `192.168.10.50`, gateway `192.168.10.1`, DNS `10.0.0.2`.
-- **Router R1 DHCP Pool 2 (`CLIENT2_POOL`):** Leases `192.168.11.10` - `192.168.11.50`, gateway `192.168.11.1`, DNS `10.0.0.2`.
-- **Router R2 Authoritative DNS:** Configured with `ip dns server` and static host mapping `server.stanton.edu` -> `192.168.20.100`.
+Router R1 has three roles: default gateway for all three subnets, DHCP server for Subnets A and B, and authoritative DNS server.
+
+- **DHCP Pool 1 (`CLIENT1_POOL`):** Leases `192.168.10.10` - `192.168.10.50`, gateway `192.168.10.1`, DNS `192.168.10.1`.
+- **DHCP Pool 2 (`CLIENT2_POOL`):** Leases `192.168.11.10` - `192.168.11.50`, gateway `192.168.11.1`, DNS `192.168.11.1`.
+- **Authoritative DNS:** `ip dns server` with the static host mapping `ip host server.stanton.edu 192.168.20.100`. Each client queries R1 on its own gateway address (`udp port 53`).
+- **Server addressing:** the Game Server is configured statically as `192.168.20.100/24` with gateway `192.168.20.1`, so its DNS record never changes.
 
 ### 5.3 Deployment Strategy & Wireshark Trace Capture
 
-- **CML Deployment Strategy:** Build the `server` and `client` binaries with `make`. Run `./server -p <port>` on the Subnet C node (`192.168.20.100`) behind Router R2, and `./client -i server.stanton.edu -p <port>` on the Subnet A and Subnet B nodes behind Router R1.
-- **Cisco Infrastructure Configuration:** Router R1 DHCP pools (`CLIENT1_POOL`, `CLIENT2_POOL`) and Router R2 authoritative DNS (`ip host server.stanton.edu 192.168.20.100`).
-- **Wireshark Trace Capture Plan:** Capture DHCP DORA exchange (`dhcp_negotiation.pcap`) and DNS query/response resolution (`dns_lookup.pcap`).
+- **CML Deployment Strategy:** Build the `server` and `client` binaries with `make`. Run `./server -p <port>` on the Subnet C node (`192.168.20.100`, listening on `0.0.0.0`), and `./client -i server.stanton.edu -p <port>` on the Subnet A and Subnet B nodes. Every client-server packet passes through R1.
+- **Cisco Infrastructure Configuration:** Router R1 interface addressing (`Gi0/1`–`Gi0/3`), DHCP pools (`CLIENT1_POOL`, `CLIENT2_POOL`), and authoritative DNS (`ip dns server`, `ip host server.stanton.edu 192.168.20.100`). The topology is exported as `sprint_4_topology.yaml`.
+- **Link Impairment Testing (Sprint 5):** A CML link condition on the R1 `Gi0/3` <-> Server link (100–250 ms latency, 20 ms jitter, 5–10 % loss) subjects all game traffic to delay and loss. A capture on that link (`sprint_5_degraded_network.pcap`) shows TCP retransmissions, duplicate ACKs and RTT delays.
+- **Wireshark Trace Capture Plan:** Capture the DHCP DORA exchange and DNS query/response resolution (`sprint_4_dns_lookup.pcap`), and gameplay under impairment (`sprint_5_degraded_network.pcap`).

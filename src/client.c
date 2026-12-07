@@ -1,10 +1,16 @@
 /*
  * Fairy Chess client.
  *
- * Implements the client FSM (docs/fsm_specification.md): ENTER, PAIR,
+ * Implements the client FSM (sprint_1_fsm.md): ENTER, PAIR,
  * WAIT, TURN, FINISH. A single thread polls the server socket and the
  * keyboard, so keepalives and server messages keep flowing while the user
  * is typing.
+ *
+ * The session token from ACCEPT is kept in ~/.fairychess/ so that, if the
+ * connection drops mid-game (Ctrl-C, closed terminal, network loss),
+ * re-running the client with the same player ID resumes the game: the
+ * server answers with STATE_RESUME and replays the moves so far (RESUME).
+ * Only the 'quit' command forfeits.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -19,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "cli.h"
@@ -26,7 +33,7 @@
 #include "net.h"
 #include "timing.h"
 
-enum State { PAIR, WAIT, TURN };
+enum State { PAIR, RESUME, WAIT, TURN };
 
 struct Client {
 	int fd;
@@ -35,7 +42,12 @@ struct Client {
 	long long last_rx, last_keepalive;
 
 	u8 id[ID_MAX_SIZE];
+	u8 token[TOKEN_SIZE]; // Session token: all zero for a new player
 	int awaiting_id;   // PAIR: the server rejected our ID; the next line is a new one
+
+	struct StateResume resume; // RESUME: the game being restored
+	int resume_start_seen;     // RESUME: the original START has been applied
+	unsigned resume_left;      // RESUME: UPDATEs still to replay
 
 	struct Game g;
 	u8 color;
@@ -45,11 +57,85 @@ struct Client {
 };
 
 static volatile sig_atomic_t interrupted;
+static struct Client *client; // For exit paths that don't take a client
 
 static void on_sigint(int sig)
 {
 	(void)sig;
 	interrupted = 1;
+}
+
+/* ---- Session token file: ~/.fairychess/<hex of the player ID>.token ---- */
+
+static int token_path(const u8 id[ID_MAX_SIZE], char *out, size_t cap, int make_dir)
+{
+	const char *home = getenv("HOME");
+	if (!home || !*home)
+		return -1;
+	int n = snprintf(out, cap, "%s/.fairychess", home);
+	if (n < 0 || (size_t)n >= cap)
+		return -1;
+	if (make_dir)
+		mkdir(out, 0700);
+	for (int i = 0; i < ID_MAX_SIZE && id[i]; i++) { // Hex: IDs may hold '/' or spaces
+		int k = snprintf(out + n, cap - (size_t)n, "%s%02x", i ? "" : "/", id[i]);
+		if (k < 0 || (size_t)(n += k) >= cap)
+			return -1;
+	}
+	if ((size_t)n + 7 >= cap)
+		return -1;
+	strcpy(out + n, ".token");
+	return 0;
+}
+
+static void token_load(struct Client *c)
+{
+	char path[512];
+	memset(c->token, 0, TOKEN_SIZE);
+	if (token_path(c->id, path, sizeof path, 0) < 0)
+		return;
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return;
+	if (fread(c->token, 1, TOKEN_SIZE, f) != TOKEN_SIZE)
+		memset(c->token, 0, TOKEN_SIZE);
+	fclose(f);
+}
+
+static void token_save(const struct Client *c)
+{
+	char path[512];
+	if (token_path(c->id, path, sizeof path, 1) < 0)
+		return;
+	mode_t old = umask(077);
+	FILE *f = fopen(path, "wb");
+	umask(old);
+	if (!f)
+		return;
+	fwrite(c->token, 1, TOKEN_SIZE, f);
+	fclose(f);
+}
+
+// The session is over (game ended, forfeited, or refused): forget the token.
+static void token_forget(struct Client *c)
+{
+	char path[512];
+	memset(c->token, 0, TOKEN_SIZE);
+	if (token_path(c->id, path, sizeof path, 0) == 0)
+		unlink(path);
+}
+
+static int has_token(const struct Client *c)
+{
+	for (int i = 0; i < TOKEN_SIZE; i++)
+		if (c->token[i])
+			return 1;
+	return 0;
+}
+
+static int in_game(const struct Client *c)
+{
+	return c->st == TURN || c->st == RESUME;
 }
 
 /* ---- Keyboard input, read a line at a time without blocking ---- */
@@ -106,6 +192,11 @@ static void prompt(const char *text)
 static void lost_server(const char *why)
 {
 	printf("\n[ERROR] %s\n", why);
+	if (client && in_game(client))
+		printf("The server holds the game for %d seconds: run the client again with the same "
+		       "player ID to resume.\n", RECONNECT_GRACE_MS / 1000);
+	else if (client)
+		token_forget(client);
 	exit(1);
 }
 
@@ -129,25 +220,41 @@ static void fatal(struct Client *c, u8 code, const char *why)
 	send_msg(c->fd, MSG_ERROR, &e, sizeof e);
 	send_msg(c->fd, MSG_DISCONNECT, NULL, 0);
 	close(c->fd);
+	token_forget(c);
 	exit(1);
 }
 
-// Leaving is always a forfeit during a game.
+// 'quit' is always a forfeit during a game.
 static void quit(struct Client *c)
 {
 	send_msg(c->fd, MSG_DISCONNECT, NULL, 0);
 	close(c->fd);
-	if (c->st == TURN)
+	token_forget(c);
+	if (in_game(c))
 		printf("\nYou left the game. Leaving counts as a forfeit.\n");
 	else
 		printf("\nDisconnected.\n");
 	exit(0);
 }
 
+/*
+ * Ctrl-C or a closed terminal mid-game: drop the connection without
+ * DISCONNECT, so the server holds the game, and keep the token to resume.
+ */
+static void drop(struct Client *c)
+{
+	close(c->fd);
+	printf("\nConnection dropped. The server holds the game for %d seconds: run the client "
+	       "again with player ID '%s' to resume. (Type 'quit' in game to forfeit instead.)\n",
+	       RECONNECT_GRACE_MS / 1000, (const char *)c->id);
+	exit(130);
+}
+
 static void send_connect(struct Client *c)
 {
 	struct Connect m;
 	memcpy(m.id, c->id, sizeof m.id);
+	memcpy(m.token, c->token, sizeof m.token);
 	send_or_exit(c, MSG_CONNECT, &m, sizeof m);
 }
 
@@ -181,6 +288,10 @@ static void handle_start(struct Client *c, const struct Msg *m)
 	u8 code = game_from_start(&c->g, &s);
 	if (code)
 		fatal(c, code, "The server sent an invalid board layout");
+	if (c->st == RESUME) { // The original layout; the moves so far follow
+		c->resume_start_seen = 1;
+		return;
+	}
 
 	c->color = s.color;
 	memcpy(c->opponent, s.id, ID_MAX_SIZE);
@@ -210,12 +321,62 @@ static void handle_go(struct Client *c, const struct Msg *m)
 	prompt("Your move: ");
 }
 
+// RESUME is complete: the board matches the server's again.
+static void finish_resume(struct Client *c)
+{
+	struct StateResume *r = &c->resume;
+	c->st = TURN;
+	unsigned mine = be16_get(r->my_clock), theirs = be16_get(r->opp_clock);
+	printf("\n=== STATE_RESUME: rejoined the game against %s ===\n", c->opponent);
+	printf("Restored %u moves. You play %s. Clocks: you %u:%02u, %s %u:%02u.\n",
+	       be16_get(r->moves), color_name(c->color), mine / 60, mine % 60, c->opponent,
+	       theirs / 60, theirs % 60);
+	show_board(c);
+	if (c->g.turn != c->color)
+		printf("Waiting for %s's move...\n", c->opponent);
+	fflush(stdout);
+}
+
+static void handle_state_resume(struct Client *c, const struct Msg *m)
+{
+	memcpy(&c->resume, m->payload, sizeof c->resume);
+	memcpy(c->opponent, c->resume.id, ID_MAX_SIZE);
+	c->opponent[ID_MAX_SIZE - 1] = '\0';
+	c->color = c->resume.color;
+	c->resume_start_seen = 0;
+	c->resume_left = be16_get(c->resume.moves);
+	c->st = RESUME;
+	printf("\nThe server held your game: restoring it...\n");
+}
+
+static void handle_opponent_status(struct Client *c, const struct Msg *m)
+{
+	struct OpponentStatus st;
+	memcpy(&st, m->payload, sizeof st);
+	if (st.status == OPP_AWAY)
+		printf("\n[STATUS] %s is temporarily disconnected. The server holds the game for up to "
+		       "%u seconds; if they don't return, you win.\n", c->opponent, be16_get(st.grace));
+	else
+		printf("\n[STATUS] %s reconnected. The game continues.\n", c->opponent);
+	if (c->awaiting_move)
+		prompt("Your move: ");
+	fflush(stdout);
+}
+
 static void handle_update(struct Client *c, const struct Msg *m)
 {
 	struct Update up;
 	memcpy(&up, m->payload, sizeof up);
 	struct Move mv;
 	memcpy(&mv, &up, sizeof mv);
+
+	if (c->st == RESUME) { // Replay silently
+		if (MOVE_IS_INVALID(game_move(&c->g, &mv)))
+			fatal(c, ERR_UPDATE_BAD_STATE, "Could not replay the game's moves");
+		if (--c->resume_left == 0)
+			finish_resume(c);
+		return;
+	}
 
 	char text[MOVE_TEXT_MAX];
 	move_format(&c->g, &mv, text);
@@ -253,6 +414,10 @@ static void handle_error(struct Client *c, const struct Msg *m)
 {
 	u8 code = m->payload[0];
 	printf("\n[SERVER ERROR] %s\n", error_str(code));
+	if (code == ERR_BAD_SESSION_TOKEN || code == ERR_NO_SESSION) {
+		token_forget(c);
+		printf("Your saved session can't be resumed; run the client again to join as a new player.\n");
+	}
 	if (c->st == PAIR && (code == ERR_BAD_PLAYER_ID || code == ERR_DUPLICATE_PLAYER_ID)) {
 		c->awaiting_id = 1;
 		prompt("Enter a different player ID: ");
@@ -276,6 +441,7 @@ static void handle_end(struct Client *c, const struct Msg *m)
 	printf("\n");
 	send_msg(c->fd, MSG_DISCONNECT, NULL, 0);
 	close(c->fd);
+	token_forget(c);
 	exit(0);
 }
 
@@ -295,6 +461,8 @@ static void handle_message(struct Client *c, const struct Msg *m)
 			handle_draw(c, m);
 		return; // Ignored in PAIR and WAIT
 	case MSG_END:
+		if (c->st == RESUME)
+			c->st = TURN; // The game ended while we were away
 		if (c->st != PAIR) {
 			handle_end(c, m);
 			return;
@@ -302,6 +470,10 @@ static void handle_message(struct Client *c, const struct Msg *m)
 		break;
 	case MSG_ACCEPT:
 		if (c->st == PAIR) {
+			if (has_token(c))
+				printf("\nNo game was being held for you; joining as a new player.\n");
+			memcpy(c->token, m->payload, TOKEN_SIZE);
+			token_save(c);
 			c->st = WAIT;
 			printf("\nConnected as %s. Waiting for Player 2...\n", (const char *)c->id);
 			fflush(stdout);
@@ -309,8 +481,22 @@ static void handle_message(struct Client *c, const struct Msg *m)
 		}
 		break;
 	case MSG_START:
-		if (c->st == WAIT) {
+		if (c->st == WAIT || (c->st == RESUME && !c->resume_start_seen)) {
 			handle_start(c, m);
+			if (c->st == RESUME && c->resume_left == 0)
+				finish_resume(c);
+			return;
+		}
+		break;
+	case MSG_STATE_RESUME:
+		if (c->st == PAIR) {
+			handle_state_resume(c, m);
+			return;
+		}
+		break;
+	case MSG_OPPONENT_STATUS:
+		if (in_game(c)) {
+			handle_opponent_status(c, m);
 			return;
 		}
 		break;
@@ -321,7 +507,7 @@ static void handle_message(struct Client *c, const struct Msg *m)
 		}
 		break;
 	case MSG_UPDATE:
-		if (c->st == TURN) {
+		if (c->st == TURN || (c->st == RESUME && c->resume_start_seen && c->resume_left)) {
 			handle_update(c, m);
 			return;
 		}
@@ -370,6 +556,7 @@ static void handle_line(struct Client *c, char *line)
 			return;
 		}
 		memcpy(c->id, id, sizeof id);
+		token_load(c);
 		c->awaiting_id = 0;
 		send_connect(c);
 		return;
@@ -504,11 +691,17 @@ int main(int argc, char **argv)
 	sa.sa_handler = on_sigint;
 	sigemptyset(&sa.sa_mask);
 	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGHUP, &sa, NULL); // Terminal closed
+	sigaction(SIGTERM, &sa, NULL);
 
 	// ENTER: resolve first, so a DNS failure is reported before anything else
 	static struct Client c;
+	client = &c;
 	struct sockaddr_in addr = resolve_server(args.host, args.port);
 	ask_id(c.id);
+	token_load(&c);
+	if (has_token(&c))
+		printf("Found a saved session for %s: asking the server to resume it.\n", (const char *)c.id);
 	c.fd = connect_server(args.host, &addr);
 	c.st = PAIR;
 	reader_init(&c.rd);
@@ -516,8 +709,11 @@ int main(int argc, char **argv)
 	send_connect(&c);
 
 	for (;;) {
-		if (interrupted)
+		if (interrupted) {
+			if (in_game(&c))
+				drop(&c); // Resumable, unlike 'quit'
 			quit(&c);
+		}
 
 		struct pollfd pfd[2] = {{c.fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
 		int n = poll(pfd, 2, POLL_MS);

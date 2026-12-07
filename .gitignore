@@ -1,3 +1,39 @@
-build/
-/server
-/client
+# Whitelist: ignore everything, then allow only what belongs in the repository.
+# To add a new kind of file, add a "!" rule below.
+*
+
+# Allow git to descend into directories (their files are still matched below)
+!*/
+
+# Repository metadata
+!/.gitignore
+!/.gitattributes
+
+# Build and project entry point
+!/Makefile
+!/README.md
+
+# Source code
+!/src/*.c
+!/src/*.h
+!/shared/*.c
+!/shared/*.h
+
+# Tests
+!/tests/*.c
+!/tests/*.py
+
+# Documentation
+!/docs/*.md
+
+# Sprint deliverables (specs, topology, captures, reports, video)
+!/sprint_*.md
+!/sprint_*.yaml
+!/sprint_*.pcap
+!/sprint_*.pcapng
+!/sprint_*.pdf
+!/sprint_*.mp4
+
+# Images referenced by the reports
+!/images/*.png
+!/images/*.jpg
